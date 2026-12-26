@@ -120,7 +120,12 @@ module.exports = async function verifyStorefront(db) {
         if (isRoute(r, '/cart/items') && r.request().method() === 'POST') cartAdds.push(r.status());
       });
       async function check(screen) {
-        await page.evaluate(() => document.fonts.ready);
+        // The route fades in from zero opacity. Measure the final rendered colours.
+        await page.evaluate(async () => {
+          await document.fonts.ready;
+          const route = document.querySelector('.route-stage');
+          if (route) await Promise.all(route.getAnimations().map((motion) => motion.finished));
+        });
         await assertWidth(page, screen + ' at ' + width);
         captures++;
         if (![390, 1440].includes(width)) return;

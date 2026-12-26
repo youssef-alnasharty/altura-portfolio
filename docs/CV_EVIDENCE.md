@@ -103,6 +103,8 @@ On the collection page, the first size choice defaults to **In stock**. A shoppe
 
 Use the clean setup above. On Linux x64 run `npm --prefix .github/qa ci` to install the pinned QA dependencies, including axe-core. Run the browser commands **one at a time** on the production frontend build. Only the isolated eight-browser suite sets login and refresh limits to 8 and 48 for the shared local IP. Public limits are unchanged. Browser runs use synthetic data. There is no completion-time claim for first-time visitors.
 
+The ten-scan result above was first obtained locally. The [first GitHub run](https://github.com/youssef-alnasharty/altura-portfolio/actions/runs/52025092163) completed all eight purchases but flagged the sign-in page’s Back to shop link at 390 pixels. The follow-up uses the primary text colour for that link and waits for the route entrance animation to finish before measuring. It retains the same pages, widths, axe rules and zero-violation assertion. See [the latest PR checks](https://github.com/youssef-alnasharty/altura-portfolio/pull/3/checks) for the independent result.
+
 ### Local catalog benchmark
 
 Both versions served `GET /api/v1/catalog/products?limit=5&inStock=true` on loopback. Each used the same PostgreSQL 17.12 cluster and a 12-connection pool, Node 24.24.0, Prisma 6.19.3 and statement logging. We ran the original nine active products first. The larger fixture added 991 products with one available Bone/M variant each. Each response had to return HTTP 200, the expected total and the first five slugs in order. The separate matrix above exercises unavailable variants.
