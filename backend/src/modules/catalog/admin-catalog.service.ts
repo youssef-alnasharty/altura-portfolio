@@ -45,17 +45,11 @@ export class AdminCatalogService {
     if (query.collection) {
       where.collections = { some: { collection: { slug: query.collection.toLowerCase() } } };
     }
-    if (query.color || query.size || query.inStock !== undefined) {
-      const variantFilter: Prisma.ProductVariantWhereInput = {};
-      if (query.color) variantFilter.colorName = { equals: query.color, mode: 'insensitive' };
-      if (query.size) variantFilter.size = { equals: query.size, mode: 'insensitive' };
-      if (query.inStock === true) variantFilter.inventory = { is: { quantity: { gt: 0 } } };
-      if (query.inStock === false) variantFilter.inventory = { is: { quantity: 0 } };
-      where.variants = { some: variantFilter };
-    }
+    where.variants = this.catalogService.variantFilter(query);
 
     const skip = (query.page - 1) * query.limit;
     const orderBy = this.orderBy(query.sort);
+    orderBy.push({ id: 'asc' });
     const [items, total] = await this.prisma.$transaction([
       this.prisma.product.findMany({
         where,
@@ -65,7 +59,7 @@ export class AdminCatalogService {
         take: query.limit,
       }),
       this.prisma.product.count({ where }),
-    ]);
+    ], { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 
     return {
       items: items.map((item) => this.toAdminProduct(item)),

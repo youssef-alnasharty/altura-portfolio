@@ -26,6 +26,12 @@ async function main() {
   // Prisma can load its generated client's development env path. Empty values
   // deliberately prevent that implicit fallback in this isolated production test.
   for (const key of ['SMTP_PASSWORD','RESEND_API_KEY','STRIPE_SECRET_KEY','PAYMOB_SECRET_KEY']) env[key]='';
+  const storefront = process.argv.includes('--storefront');
+  // Eight independent browsers share a single local IP. Keep the default in all other suites.
+  if (storefront) {
+    env.RATE_LIMIT_LOGIN_LIMIT = '8';
+    env.RATE_LIMIT_REFRESH_LIMIT = '48'; // Up to six page loads per browser.
+  }
   delete env.VERCEL;
   const validation=require('../backend/dist/src/common/config/env.validation').envValidationSchema.validate(env,{allowUnknown:true});
   if(validation.error) { console.error('Configuration validation fields:',validation.error.details.map(d=>d.path.join('.')||'portfolio profile')); throw new Error('QA configuration invalid'); }
@@ -67,6 +73,11 @@ async function main() {
     const log = fs.openSync(path.join(temp, 'front.log'), 'a');
     front = cp.spawn(process.execPath, ['node_modules/next/dist/bin/next', 'start', '-H', '127.0.0.1', '-p', '3307'], { cwd: root, env, stdio: ['ignore', log, log], windowsHide: true }); fs.closeSync(log);
     await ready('http://127.0.0.1:3307/', front);
+    if (storefront) {
+      stage = 'storefront browser checks';
+      await require('./verify-storefront.cjs')(db);
+      return;
+    }
     stage = 'proxy, cookies, and isolation';
     assert.equal((await fetch('http://127.0.0.1:4507/api/v1/catalog/products')).status, 401);
     const a = visitor(), b = visitor(), owner = visitor();

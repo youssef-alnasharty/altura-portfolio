@@ -40,7 +40,9 @@ export class ListProductsQueryDto {
   size?: string;
 
   @IsOptional()
-  @Transform(({ value }) => {
+  // Read the input before implicit conversion turns the string 'false' into true.
+  @Transform(({ obj, key }) => {
+    const value = obj[key];
     if (value === true || value === 'true') return true;
     if (value === false || value === 'false') return false;
     return value;

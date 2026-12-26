@@ -11,30 +11,8 @@ export class CatalogService {
   async listProducts(query: ListProductsQueryDto) {
     const where = this.buildPublicWhere(query);
     const orderBy = this.buildOrderBy(query.sort);
+    orderBy.push({ id: 'asc' });
     const skip = (query.page - 1) * query.limit;
-
-    if (query.inStock !== undefined) {
-      // Exact sellable availability is quantity - reservedQuantity. Prisma cannot express
-      // that cross-column arithmetic in a relation filter, so stock-filtered catalog
-      // requests are filtered after hydration. The ALTURA catalog is intentionally
-      // small; this preserves correctness once checkout reservations are enabled.
-      const all = await this.prisma.product.findMany({
-        where,
-        include: catalogProductInclude,
-        orderBy,
-      });
-      const filtered = all
-        .map((product) => this.toStorefrontProduct(product))
-        .filter((product) => product.inStock === query.inStock);
-      const total = filtered.length;
-      return {
-        items: filtered.slice(skip, skip + query.limit),
-        page: query.page,
-        limit: query.limit,
-        total,
-        pages: Math.max(1, Math.ceil(total / query.limit)),
-      };
-    }
 
     const [items, total] = await this.prisma.$transaction([
       this.prisma.product.findMany({
@@ -45,7 +23,7 @@ export class CatalogService {
         take: query.limit,
       }),
       this.prisma.product.count({ where }),
-    ]);
+    ], { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 
     return {
       items: items.map((product) => this.toStorefrontProduct(product)),
@@ -186,18 +164,47 @@ export class CatalogService {
       };
     }
 
-    const variantFilter: Prisma.ProductVariantWhereInput = { active: true };
-    if (query.color) {
-      variantFilter.colorName = { equals: query.color.trim(), mode: 'insensitive' };
-    }
-    if (query.size) {
-      variantFilter.size = { equals: query.size.trim(), mode: 'insensitive' };
-    }
-    if (query.color || query.size) {
-      where.variants = { some: variantFilter };
-    }
-
+    where.variants = this.variantFilter(query);
     return where;
+  }
+
+  variantFilter(query: ListProductsQueryDto): Prisma.ProductVariantListRelationFilter | undefined {
+    if (!query.color && !query.size && query.inStock === undefined) return undefined;
+    const matching: Prisma.ProductVariantWhereInput = { active: true };
+    if (query.color) matching.colorName = { equals: query.color.trim(), mode: 'insensitive' };
+    if (query.size) matching.size = { equals: query.size.trim(), mode: 'insensitive' };
+    if (query.inStock === undefined) return { some: matching };
+
+    // Compare columns of the same inventory row. A different colour or size
+    // must never qualify this SKU. Missing inventory is not sellable.
+    const sellable: Prisma.ProductVariantWhereInput = {
+      ...matching,
+      inventory: { is: { quantity: { gt: this.prisma.inventory.fields.reservedQuantity } } },
+    };
+    return query.inStock ? { some: sellable } : { some: matching, none: sellable };
+  }
+
+  async availability(slugs: string[]) {
+    const products = await this.prisma.product.findMany({
+      where: { status: ProductStatus.ACTIVE, slug: { in: slugs } },
+      select: {
+        slug: true,
+        variants: {
+          where: { active: true },
+          select: {
+            colorName: true, size: true,
+            inventory: { select: { quantity: true, reservedQuantity: true } },
+          },
+        },
+      },
+    });
+    return products.map(({ slug, variants }) => ({
+      slug,
+      variants: variants.map(({ colorName, size, inventory }) => ({
+        color: colorName, size,
+        inStock: !!inventory && inventory.quantity > inventory.reservedQuantity,
+      })),
+    }));
   }
 
   private buildOrderBy(sort: ListProductsQueryDto['sort']): Prisma.ProductOrderByWithRelationInput[] {

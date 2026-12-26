@@ -3,8 +3,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
+import { commerceFetch } from "@/lib/commerce-api";
 import type { Product } from "@/data/products";
-import { colorHex } from "@/data/products";
+
 import { formatMoney } from "@/lib/money";
 import { ProductColorSwatches } from "./ProductColorSwatches";
 import { productAssetPath } from "./ProductVisual";
@@ -12,7 +13,11 @@ import { CatalogFallbackNotice } from "./CatalogFallbackNotice";
 
 const sizes = ["XS", "S", "M", "L", "XL", "L-XL", "OS", "S-M"];
 
-type DisplayVariant = { product: Product; color: string };
+type Availability = {
+  slug: string;
+  variants: Array<{ color: string; size: string; inStock: boolean }>;
+};
+type DisplayVariant = { product: Product; color: string; size?: string };
 type SortMode = "featured" | "price-asc" | "price-desc" | "name-asc";
 
 function slug(value: string) {
@@ -22,38 +27,38 @@ function slug(value: string) {
 function BalmoralCollectionCard({
   product,
   color,
-}: {
-  product: Product;
-  color: string;
-}) {
-  const [selectedColor, setSelectedColor] = useState(color);
-  const href = `/products/${product.id}?color=${encodeURIComponent(selectedColor)}`;
+  size,
+}: DisplayVariant) {
+  const [chosen, setChosen] = useState(color);
+  const selectedColor = product.colors.includes(chosen) ? chosen : color;
+  const href = `/products/${product.id}?color=${encodeURIComponent(selectedColor)}` +
+    (size ? `&size=${encodeURIComponent(size)}` : "");
   const src = productAssetPath(product, selectedColor, "front");
 
   return (
     <div className="product-preview d-grid product-archives__product">
-      <Link href={href} className="product-preview__link col-start-1 row-start-1 row-span-2 d-grid td-none">
+      <Link href={href} className="product-preview__link td-none" aria-label={`${product.name}, ${selectedColor}${size ? ", " + size : ""}`}>
         <figure className="product-preview__thumbnail col-start-1 row-start-1 w-100 position-relative overflow-clip">
           <img
             key={src}
             src={src}
-            alt={product.name}
+            alt={`${product.name} in ${selectedColor}`}
             width={1800}
             height={2250}
             loading="lazy"
             className="product-preview__img image-as-background"
           />
         </figure>
-        <div className="product-preview__content col-start-1 row-start-2 position-relative d-flex flex-column">
+        <div className="product-preview__content position-relative d-flex flex-column">
           <h3 className="product-preview__title fz-13 fz-xl-14 fw-400 lh-normal m-0">{product.name}</h3>
-          <div className="product-preview__meta d-flex">
-            <p className="product-preview__price d-flex fz-13 fz-xl-14 fw-400 lh-normal m-0">
-              <span>{formatMoney(product.price, product.currency)}</span>
-            </p>
-            <ProductColorSwatches product={product} color={selectedColor} onChange={setSelectedColor} />
-          </div>
         </div>
       </Link>
+      <div className="product-preview__meta d-flex">
+        <p className="product-preview__price d-flex fz-13 fz-xl-14 fw-400 lh-normal m-0">
+          <span>{formatMoney(product.price, product.currency)}</span>
+        </p>
+        <ProductColorSwatches product={product} color={selectedColor} onChange={setChosen} />
+      </div>
     </div>
   );
 }
@@ -63,20 +68,37 @@ export function CollectionPage({ title, source }: { title: string; source: Produ
   const [stock, setStock] = useState<"all" | "in" | "out">("all");
   const [selectedSizes, setSelectedSizes] = useState<string[]>([]);
   const [sort, setSort] = useState<SortMode>("featured");
-  const filterButton = useRef<HTMLButtonElement>(null);
 
-  const filtered = useMemo(
-    () =>
-      source.filter((product) => {
-        const stockMatch = stock === "all" || (stock === "in" ? product.inStock : !product.inStock);
-        const sizeMatch = selectedSizes.length === 0 || selectedSizes.some((size) => product.sizes.includes(size));
-        return stockMatch && sizeMatch;
-      }),
-    [source, stock, selectedSizes],
-  );
+  const panel = useRef<HTMLDialogElement>(null);
+  const hasFilters = stock !== "all" || selectedSizes.length > 0;
+  const [refresh, setRefresh] = useState(0);
+  const [snapshot, setSnapshot] = useState<{ key: string; data: Availability[] | null } | null>(null);
+  const slugs = [...new Set(source.map(p => p.id))].join(",");
+  const key = JSON.stringify([slugs, selectedSizes, stock, refresh]);
+  const current = hasFilters && snapshot?.key === key ? snapshot : null;
+  useEffect(() => {
+    if (!hasFilters || !slugs) { setSnapshot(null); return; }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      const products = slugs.split(",");
+      const batches: Promise<Availability[]>[] = [];
+      for (let i = 0; i < products.length; i += 50) {
+        const batch = products.slice(i, i + 50).join(",");
+        batches.push(commerceFetch<Availability[]>("/catalog/availability?slugs=" + encodeURIComponent(batch),
+          { signal: controller.signal, cache: "no-store" }, { timeoutMs: 8000 }));
+      }
+      void Promise.all(batches)
+        .then(responses => {
+          if (!responses.every(Array.isArray)) throw new Error("Invalid availability response");
+          if (!controller.signal.aborted) setSnapshot({ key, data: responses.flat() });
+        })
+        .catch(() => { if (!controller.signal.aborted) setSnapshot({ key, data: null }); });
+    }, 120);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [hasFilters, slugs, key]);
 
   const ordered = useMemo(() => {
-    const items = [...filtered];
+    const items = [...source];
     const featuredRank: Record<string, number> = {
       "meridian-tee": 1,
       "northline-tee": 2,
@@ -101,18 +123,36 @@ export function CollectionPage({ title, source }: { title: string; source: Produ
         break;
     }
     return items;
-  }, [filtered, sort]);
+  }, [source, sort]);
 
-  const displayVariants = useMemo<DisplayVariant[]>(
-    () => ordered.flatMap((product) => product.colors.map((color) => ({ product, color }))),
-    [ordered],
-  );
+  const displayVariants = useMemo<DisplayVariant[]>(() => {
+    if (!hasFilters) return ordered.flatMap(product => product.colors.map(color => ({ product, color })));
+    if (!current?.data) return [];
+    const live = new Map(current.data.map(entry => [entry.slug, entry.variants]));
+    return ordered.flatMap(product => {
+      const variants = live.get(product.id) ?? [];
+      const matches = product.colors.flatMap(color => {
+        const choices = variants.filter(v => v.color === color && (!selectedSizes.length || selectedSizes.includes(v.size)));
+        const available = choices.find(v => v.inStock);
+        if (!choices.length || (stock === "out" && available) || (stock === "in" && !available)) return [];
+        return [{ color, size: (available ?? choices[0]).size }];
+      });
+      // Only show a swatch when it qualifies for this exact size and stock filter.
+      return matches.map(({ color, size }) => ({ product: { ...product, colors: [color] }, color, size }));
+    });
+  }, [current, hasFilters, ordered, selectedSizes, stock]);
+
+  function clearFilters() { setStock("all"); setSelectedSizes([]); }
+  function closeFilters() {
+    panel.current?.close();
+  }
 
   function toggleSize(size: string) {
+    // Default the first size choice to buyable items. All and Sold out remain explicit options.
+    if (!selectedSizes.length && stock === "all") setStock("in");
     setSelectedSizes((current) => (current.includes(size) ? current.filter((item) => item !== size) : [...current, size]));
   }
 
-  const hasFilters = stock !== "all" || selectedSizes.length > 0;
   const collectionImage =
     title === "Shop All" || title === "Fall 26"
       ? "/editorial/new-arrivals.jpg"
@@ -132,17 +172,14 @@ export function CollectionPage({ title, source }: { title: string; source: Produ
   const isCollectionFamily = ["Shop All", "Fall 26", "Performance", "Lifestyle", "Collection", "Complete Fleet"].includes(title);
   const heroImage = isAccessoriesFamily || isBottomsFamily || isTopsFamily || isCollectionFamily ? balmoralHero : collectionImage;
 
-  useEffect(() => {
-    if (!filtersOpen) return;
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        setFiltersOpen(false);
-        window.requestAnimationFrame(() => filterButton.current?.focus());
-      }
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [filtersOpen]);
+  const availabilityStatus = (
+    <>
+      {hasFilters && !!slugs && !current && <p role="status" className="stock-state">Checking availability…</p>}
+      {hasFilters && current && !current.data && <div role="alert" className="stock-state">
+        Availability could not be confirmed. <button onClick={() => setRefresh(n => n + 1)}>Try again</button>
+      </div>}
+    </>
+  );
 
   return (
     <main className="collection-page" data-purpose="collection-page">
@@ -188,15 +225,15 @@ export function CollectionPage({ title, source }: { title: string; source: Produ
         >
           <header className="product-archives__header d-flex align-items-center justify-content-between" style={{ minHeight: "24px" }}>
             <h2 className="product-archives__title ff-heading fz-13 fz-md-14 fz-xl-15 fw-400 lh-normal m-0" style={{ lineHeight: 1.2 }}>
-              Collection
+              {hasFilters && current?.data ? `${displayVariants.length} matches` : "Collection"}
+              {hasFilters && <button type="button" className="stock-clear" onClick={clearFilters}>Clear filters</button>}
             </h2>
             <button
-              ref={filterButton}
               className="btn product-archives__filterBtn fz-13 fz-md-14 fz-xl-15 tt-none --link --link-no-underline --link-icon-left"
               aria-controls="product-archives__filters"
               aria-expanded={filtersOpen}
               aria-label="Filter by"
-              onClick={() => setFiltersOpen((open) => !open)}
+              onClick={() => { panel.current?.showModal(); setFiltersOpen(true); }}
               style={{
                 display: "inline-flex",
                 alignItems: "center",
@@ -226,61 +263,18 @@ export function CollectionPage({ title, source }: { title: string; source: Produ
             </button>
           </header>
 
-          {/* Filters drawer — Balmoral replica — exact sizes from screenshot */}
-          <div
+          <dialog
+            ref={panel}
+            onClose={() => setFiltersOpen(false)}
+            aria-label="Filter and sort"
             id="product-archives__filters"
-            className="product-archives__filters position-absolute z-1000 d-grid col-gap-10 row-gap-10 bg-color-white color-black"
-            aria-hidden={!filtersOpen}
-            inert={!filtersOpen ? (true as any) : undefined}
-            style={
-              filtersOpen
-                ? {
-                    display: "grid",
-                    gridTemplateColumns: "1fr auto",
-                    top: 0,
-                    // left/right handled by CSS: mobile = full, desktop = right-aligned narrow
-                    padding: "10px 12px 14px",
-                    background: "var(--surface)",
-                    color: "var(--text-primary)",
-                    border: "1px solid var(--line)",
-                    zIndex: 10,
-                    maxWidth: "380px",
-                    width: "calc(100vw - var(--container-fluid-margin) * 2)",
-                    right: "var(--container-fluid-margin)",
-                    left: "auto" as any,
-                    boxShadow: "0 4px 24px rgba(0,0,0,0.08)",
-                  }
-                : { display: "none" }
-            }
+            className="product-archives__filters"
           >
-            <p
-              className="btn product-archives__filters__title fz-13 tt-none m-0 pointer-events-none --link --link-no-underline --link-icon-left d-flex align-items-center"
-              style={{ gap: "8px", fontSize: "13px", fontWeight: 400, lineHeight: 1 }}
-            >
-              <span
-                className="btn__icon --icon-filter d-inline-flex align-items-center justify-content-center"
-                aria-hidden="true"
-                style={{ opacity: 0.7, display: "inline-flex", flexShrink: 0, width: "12px", height: "10px", lineHeight: 0 }}
-              >
-                <svg width="12" height="10" viewBox="0 0 12 10" fill="none" xmlns="http://www.w3.org/2000/svg" style={{ display: "block" }}>
-                  <line x1="12" y1="8" x2="0" y2="8" stroke="currentColor" strokeWidth="1" />
-                  <line x1="9" y1="6" x2="9" y2="10" stroke="currentColor" strokeWidth="1" />
-                  <line x1="12" y1="2" x2="0" y2="2" stroke="currentColor" strokeWidth="1" />
-                  <line x1="3" y1="0" x2="3" y2="4" stroke="currentColor" strokeWidth="1" />
-                </svg>
-              </span>
-              <span className="btn__label" aria-hidden="true" style={{ lineHeight: 1 }}>
-                Filter by
-              </span>
-            </p>
-
+            <h2 className="stock-heading">Filter and sort</h2>
             <button
               className="btn product-archives__filters__closeBtn --ui d-inline-flex align-items-center justify-content-center"
               aria-label="Close"
-              onClick={() => {
-                setFiltersOpen(false);
-                window.requestAnimationFrame(() => filterButton.current?.focus());
-              }}
+              onClick={closeFilters}
               style={{
                 width: "28px",
                 height: "28px",
@@ -298,170 +292,53 @@ export function CollectionPage({ title, source }: { title: string; source: Produ
               </span>
             </button>
 
-            <form className="facets d-grid product-archives__filters__facets col-span-2" style={{ display: "grid", gap: "0", marginTop: "6px" } as React.CSSProperties}>
-              <div
-                className="facet d-grid align-items-center m-0 p-0 --type-list --filter-availability"
-                data-facet-slug="availability"
-                aria-label="Availability"
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "90px 1fr",
-                  alignItems: "center",
-                  borderTop: "1px solid rgba(3,5,4,0.1)",
-                  borderBottom: "1px solid rgba(3,5,4,0.1)",
-                  padding: "8px 0",
-                  columnGap: "16px",
-                } as React.CSSProperties}
-              >
-                <p className="facet__label fz-12 fw-500 lh-normal m-0 p-0" aria-hidden="true" style={{ fontSize: "12px", fontWeight: 600, lineHeight: 1.2 }}>
-                  Availability
-                </p>
-                <ul className="facet__filters d-flex align-items-center list-none m-0 p-0" role="list" style={{ gap: "16px", flexWrap: "wrap" }}>
-                  <li>
-                    <label
-                      className="facet__filter d-block tt-uppercase"
-                      style={{ fontSize: "11px", fontWeight: 500, textTransform: "uppercase", cursor: "pointer", lineHeight: 1.2, letterSpacing: "0.02em" }}
-                    >
-                      <input
-                        id={`filter-${title}-availability-1`}
-                        name={`${title}-availability`}
-                        type="radio"
-                        checked={stock === "in"}
-                        onChange={() => setStock("in")}
-                        className="facet__filter__input d-none"
-                        style={{ display: "none" }}
-                      />
-                      <span style={{ borderBottom: stock === "in" ? "1px solid currentColor" : "1px solid transparent", paddingBottom: "1px" }}>IN STOCK</span>
-                    </label>
-                  </li>
-                  <li>
-                    <label
-                      className="facet__filter d-block tt-uppercase"
-                      style={{ fontSize: "11px", fontWeight: 500, textTransform: "uppercase", cursor: "pointer", lineHeight: 1.2, letterSpacing: "0.02em" }}
-                    >
-                      <input
-                        id={`filter-${title}-availability-2`}
-                        name={`${title}-availability`}
-                        type="radio"
-                        checked={stock === "out"}
-                        onChange={() => setStock("out")}
-                        className="facet__filter__input d-none"
-                        style={{ display: "none" }}
-                      />
-                      <span style={{ borderBottom: stock === "out" ? "1px solid currentColor" : "1px solid transparent", paddingBottom: "1px" }}>OUT OF STOCK</span>
-                    </label>
-                  </li>
-                </ul>
-              </div>
-
-              <div
-                className="facet d-grid align-items-center m-0 p-0 --type-list --filter-size"
-                data-facet-slug="size"
-                aria-label="Size"
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "90px 1fr",
-                  alignItems: "center",
-                  borderBottom: "1px solid rgba(3,5,4,0.1)",
-                  padding: "8px 0",
-                  columnGap: "16px",
-                } as React.CSSProperties}
-              >
-                <p className="facet__label fz-12 fw-500 lh-normal m-0 p-0" aria-hidden="true" style={{ fontSize: "12px", fontWeight: 600, lineHeight: 1.2 }}>
-                  Size
-                </p>
-                <ul className="facet__filters d-flex align-items-center list-none m-0 p-0" role="list" style={{ gap: "14px", flexWrap: "wrap" }}>
-                  {(title === "Accessories" ? ["L-XL", "OS", "S-M"] : sizes).map((size) => (
-                    <li key={size}>
-                      <label
-                        className="facet__filter d-block tt-uppercase"
-                        style={{ fontSize: "11px", fontWeight: 500, textTransform: "uppercase", cursor: "pointer", lineHeight: 1.2, letterSpacing: "0.02em" }}
-                      >
-                        <input
-                          id={`filter-${title}-size-${size}`}
-                          name={`filter-${title}-size`}
-                          type="checkbox"
-                          value={size}
-                          checked={selectedSizes.includes(size)}
-                          onChange={() => toggleSize(size)}
-                          className="facet__filter__input d-none"
-                          style={{ display: "none" }}
-                        />
-                        <span style={{ borderBottom: selectedSizes.includes(size) ? "1px solid currentColor" : "1px solid transparent", paddingBottom: "1px" }}>{size}</span>
-                      </label>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            </form>
-
-            <button
-              className="btn product-archives__filters__clearBtn col-span-2 justify-self-start"
-              aria-label="Remove all filters"
-              onClick={() => {
-                setStock("all");
-                setSelectedSizes([]);
-              }}
-              disabled={!hasFilters}
-              style={{
-                fontSize: "11px",
-                textTransform: "uppercase",
-                letterSpacing: "0.06em",
-                textDecoration: "underline",
-                textUnderlineOffset: "2px",
-                opacity: hasFilters ? 1 : 0.35,
-                pointerEvents: hasFilters ? "auto" : "none",
-                gridColumn: "1 / span 2",
-                justifySelf: "start",
-                marginTop: "2px",
-                lineHeight: 1.2,
-                fontWeight: 500,
-              }}
-            >
-              <span className="btn__label" aria-hidden="true">
-                REMOVE ALL FILTERS
-              </span>
-            </button>
-
-            {/* Sort — keep tiny, Balmoral style */}
-            <div
-              style={{
-                gridColumn: "1 / span 2",
-                borderTop: "1px solid rgba(3,5,4,0.07)",
-                paddingTop: "8px",
-                marginTop: "2px",
-                display: "flex",
-                gap: "12px",
-                alignItems: "center",
-              }}
-            >
-              <span style={{ fontSize: "11px", fontWeight: 600, letterSpacing: "0.04em", textTransform: "uppercase" }}>Sort</span>
-              <select
-                value={sort}
-                onChange={(event) => setSort(event.target.value as SortMode)}
-                style={{ background: "transparent", border: "0", fontSize: "11px", fontWeight: 500, textTransform: "uppercase", cursor: "pointer", letterSpacing: "0.02em" }}
-              >
+            <fieldset className="stock-options">
+              <legend>Availability</legend>
+              {(["all", "in", "out"] as const).map(option => (
+                <label key={option}>
+                  <input name="availability" type="radio" checked={stock === option} onChange={() => setStock(option)} />
+                  <span>{option === "all" ? "All" : option === "in" ? "In stock" : "Sold out"}</span>
+                </label>
+              ))}
+            </fieldset>
+            <fieldset className="stock-options">
+              <legend>Size</legend>
+              {sizes.filter(size => source.some(p => p.sizes.includes(size))).map(size => (
+                <label key={size}>
+                  <input type="checkbox" checked={selectedSizes.includes(size)} onChange={() => toggleSize(size)} />
+                  <span>{size}</span>
+                </label>
+              ))}
+            </fieldset>
+            <label className="stock-sort">Sort
+              <select aria-label="Sort" value={sort} onChange={e => setSort(e.target.value as SortMode)}>
                 <option value="featured">Featured</option>
                 <option value="price-asc">Price, low to high</option>
                 <option value="price-desc">Price, high to low</option>
                 <option value="name-asc">Alphabetically</option>
               </select>
-              <span style={{ marginLeft: "auto", fontSize: "11px", opacity: 0.5 }}>{displayVariants.length} products</span>
+            </label>
+            {filtersOpen && availabilityStatus}
+            <div className="stock-actions">
+              <button type="button" className="stock-clear" disabled={!hasFilters} onClick={clearFilters}>Reset</button>
+              <button type="button" className="stock-apply" onClick={closeFilters}>
+                {hasFilters && !current?.data ? "Done" : `View results (${displayVariants.length})`}
+              </button>
             </div>
-          </div>
-
+          </dialog>
+          {!filtersOpen && availabilityStatus}
           <div className="product-archives__productsWrap d-flex flex-column row-gap-40" style={{ opacity: 1, transition: "opacity 0.25s linear" } as React.CSSProperties}>
             <ol
               className="product-archives__products d-grid grid-column-2 grid-column-md-4 col-gap-10 row-gap-20 row-gap-md-10 row-gap-xl-30 list-none m-0 p-0"
               style={{ display: "grid" } as React.CSSProperties}
             >
-              {displayVariants.map(({ product, color }, index) => (
+              {displayVariants.map(({ product, color, size }, index) => (
                 <li key={`${product.id}-${color}`} style={{ ["--index" as any]: index + 1 } as React.CSSProperties}>
-                  <BalmoralCollectionCard product={product} color={color} />
+                  <BalmoralCollectionCard product={product} color={color} size={size} />
                 </li>
               ))}
             </ol>
-            {displayVariants.length === 0 && <div className="collection-empty" style={{ padding: "40px 0", textAlign: "center", color: "var(--text-muted)" }}>No products match the selected filters.</div>}
+            {(!hasFilters || !slugs || current?.data) && displayVariants.length === 0 && <div className="collection-empty" style={{ padding: "40px 0", textAlign: "center", color: "var(--text-muted)" }}>No products match the selected filters.</div>}
           </div>
         </div>
       </div>

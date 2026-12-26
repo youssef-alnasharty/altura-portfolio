@@ -57,14 +57,14 @@ export function AlturaProductCard({
 
         <div className="product-preview__content d-flex flex-column">
           <h3 className="product-preview__title fz-13 fz-xl-14 fw-400 lh-normal m-0">{product.name}</h3>
-          <div className="product-preview__meta d-flex">
+        </div>
+      </Link>
+      <div className="product-preview__meta d-flex">
             <p className="product-preview__price d-flex fz-13 fz-xl-14 fw-400 lh-normal m-0">
               <span>{formatMoney(product.price, product.currency)}</span>
             </p>
             <ProductColorSwatches product={product} color={selectedColor} onChange={setSelectedColor} />
-          </div>
-        </div>
-      </Link>
+      </div>
     </div>
   );
 }

@@ -2,7 +2,7 @@
 
 import { getUserErrorMessage } from "@/lib/api-errors";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { createPortal } from "react-dom";
 import { colorHex, type Product } from "@/data/products";
@@ -15,12 +15,14 @@ import { useCustomerAuth } from "@/components/account/CustomerAuthProvider";
 import { CatalogFallbackNotice } from "./CatalogFallbackNotice";
 import { ProductImageViewer } from "./ProductImageViewer";
 
-export function ProductDetail({ product, recommendations = [], initialColor }: { product: Product; recommendations?: Product[]; initialColor?: string }) {
+export function ProductDetail({ product, recommendations = [], initialColor, initialSize }: { product: Product; recommendations?: Product[]; initialColor?: string; initialSize?: string }) {
   const firstColor = initialColor && product.colors.includes(initialColor) ? initialColor : product.colors[0];
   const [clientReady, setClientReady] = useState(false);
   useEffect(() => setClientReady(true), []);
   const [color, setColor] = useState(firstColor);
-  const [size, setSize] = useState(product.sizes[0]);
+  const [size, setSize] = useState(initialSize && product.sizes.includes(initialSize) ? initialSize : product.sizes[0]);
+  const [inventoryRevision, retryInventory] = useState(0);
+  const [adding, setAdding] = useState(false);
   const [descOpen, setDescOpen] = useState(false);
   const [added, setAdded] = useState(false);
   const [commerceProduct, setCommerceProduct] = useState<CommerceCatalogProduct | null>(null);
@@ -31,24 +33,22 @@ export function ProductDetail({ product, recommendations = [], initialColor }: {
   const [wishlistBusy, setWishlistBusy] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [recentProducts, setRecentProducts] = useState<Product[]>([]);
-  const sizeWrapRef = useRef<HTMLDivElement>(null);
-  const [sizeLine, setSizeLine] = useState({ left: 0, width: 0 });
   const { addItem, openCart } = useCart();
   const { state: customerState, apiFetch } = useCustomerAuth();
   const mediaViews = ["front", "back", "detail", "angled"] as const;
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     setCatalogLoading(true);
-    void commerceFetch<CommerceCatalogProduct>(`/catalog/products/${encodeURIComponent(product.id)}`)
-      .then((r) => { if (!cancelled) setCommerceProduct(r); })
-      .catch(() => { if (!cancelled) setCommerceProduct(null); })
-      .finally(() => { if (!cancelled) setCatalogLoading(false); });
-    return () => { cancelled = true; };
-  }, [product.id]);
+    void commerceFetch<CommerceCatalogProduct>(`/catalog/products/${encodeURIComponent(product.id)}`, { signal: controller.signal, cache: "no-store" })
+      .then(r => { if (!controller.signal.aborted) setCommerceProduct(r); })
+      .catch(() => { if (!controller.signal.aborted) setCommerceProduct(null); })
+      .finally(() => { if (!controller.signal.aborted) setCatalogLoading(false); });
+    return () => controller.abort();
+  }, [product.id, inventoryRevision]);
 
   const selectedColorway = commerceProduct?.colorways.find((c) => c.name.toLowerCase() === color.toLowerCase());
-  const availableSizes = selectedColorway?.variants.map((v) => v.size) ?? product.sizes;
+  const availableSizes = selectedColorway?.variants.filter(v => v.inStock).map(v => v.size) ?? [];
   const selectedVariant: CommerceCatalogVariant | undefined = selectedColorway?.variants.find((v) => v.size === size);
   const displayedPrice = selectedVariant?.price ?? commerceProduct?.basePrice ?? product.price;
   const displayProduct = commerceProduct ? catalogProductToStorefrontProduct(commerceProduct, product) : product;
@@ -59,28 +59,10 @@ export function ProductDetail({ product, recommendations = [], initialColor }: {
     }
   }, [commerceProduct, color]);
 
-  useEffect(() => {
-    if (availableSizes.length && !availableSizes.includes(size)) setSize(availableSizes[0]);
-  }, [availableSizes, size]);
-
-  useEffect(() => {
-    const measure = () => {
-      const wrap = sizeWrapRef.current;
-      if (!wrap) return;
-      const selected = wrap.querySelector<HTMLElement>('.product-form-option__input:checked + .product-form-option__btn');
-      if (selected) {
-        const wrapRect = wrap.getBoundingClientRect();
-        const btnRect = selected.getBoundingClientRect();
-        setSizeLine({ left: btnRect.left - wrapRect.left, width: btnRect.width });
-      }
-    };
-    const raf = requestAnimationFrame(measure);
-    window.addEventListener("resize", measure);
-    return () => {
-      cancelAnimationFrame(raf);
-      window.removeEventListener("resize", measure);
-    };
-  }, [size, displayProduct.sizes, commerceProduct]);
+  // Never silently change a shopper's chosen size when switching colours.
+  const addLabel = catalogLoading ? "Checking…" : !commerceProduct ? "Stock unavailable"
+    : !selectedVariant?.inStock ? "Sold out" : adding ? "Adding…" : added ? "Added to cart" : "Add to cart";
+  const cannotAdd = adding || catalogLoading || !commerceProduct || !selectedVariant?.inStock;
 
   useEffect(() => {
     let cancelled = false;
@@ -106,6 +88,7 @@ export function ProductDetail({ product, recommendations = [], initialColor }: {
   }, [product.id]);
 
   async function handleAdd() {
+    if (adding) return;
     setAddError("");
     if (catalogLoading || !commerceProduct) {
       setAddError("Live inventory is unavailable. Please try again when commerce is connected.");
@@ -116,12 +99,16 @@ export function ProductDetail({ product, recommendations = [], initialColor }: {
       return;
     }
     try {
+      setAdding(true);
       await addItem(product, color, size, selectedVariant.id);
       setAdded(true);
       setTimeout(() => openCart(), 200);
       setTimeout(() => setAdded(false), 1400);
     } catch (caught) {
       setAddError(getUserErrorMessage(caught, "cart"));
+      retryInventory(n => n + 1);
+    } finally {
+      setAdding(false);
     }
   }
 
@@ -204,13 +191,13 @@ export function ProductDetail({ product, recommendations = [], initialColor }: {
                         type="radio"
                         id={`option-1-${idx + 1}`}
                         name="option-1"
+                        aria-label={c}
                         value={c}
                         checked={color === c}
-                        onChange={() => setColor(c)}
+                        onChange={() => { setColor(c); setAddError(""); setAdded(false); }}
                       />
                       <label
                         htmlFor={`option-1-${idx + 1}`}
-                        aria-label={c}
                         className={`product-form-option__btn product-form-option__btn--color`}
                         style={{ width: 48, height: 14, minHeight: 14, borderRadius: 0, padding: 0, border: 0, background: "transparent", overflow: "visible" } as any}
                       >
@@ -231,9 +218,9 @@ export function ProductDetail({ product, recommendations = [], initialColor }: {
                 {displayProduct.sizes.length === 1 ? (
                   <span className="product-form__singleSize">{displayProduct.sizes[0].toUpperCase()}</span>
                 ) : (
-                  <div className="product-form__radioOptionWrap" ref={sizeWrapRef}>
+                  <div className="product-form__radioOptionWrap">
                     {displayProduct.sizes.map((s, idx) => {
-                      const inStock = !commerceProduct || availableSizes.includes(s);
+                      const inStock = availableSizes.includes(s);
                       return (
                         <div key={s} className="product-form-option">
                           <input
@@ -244,11 +231,11 @@ export function ProductDetail({ product, recommendations = [], initialColor }: {
                             value={s}
                             checked={size === s}
                             disabled={!inStock}
-                            onChange={() => setSize(s)}
+                            aria-label={inStock || !commerceProduct ? s : s + ", sold out"}
+                            onChange={() => { setSize(s); setAddError(""); setAdded(false); }}
                           />
                           <label
                             htmlFor={`option-2-${idx + 1}`}
-                            aria-label={s}
                             className="product-form-option__btn"
                             style={{ ["--radio-index" as any]: idx + 1 } as any}
                           >
@@ -258,26 +245,27 @@ export function ProductDetail({ product, recommendations = [], initialColor }: {
                         </div>
                       );
                     })}
-                    <span
-                      className="product-form__sizeLine"
-                      aria-hidden="true"
-                      style={{ left: `${sizeLine.left}px`, width: `${sizeLine.width}px` } as any}
-                    />
                   </div>
                 )}
               </aside>
             </div>
 
+            {!catalogLoading && !commerceProduct && <p role="alert" className="stock-state">
+              Availability could not be confirmed. <button type="button" onClick={() => retryInventory(n => n + 1)}>Try again</button>
+            </p>}
+            {!catalogLoading && commerceProduct && !selectedVariant?.inStock && <p role="status" className="stock-state">
+              {color} / {size} is sold out. {availableSizes.length ? "Available sizes: " + availableSizes.join(", ") : "Try another colour."}
+            </p>}
             <div className="product-form__btnWrap d-grid">
               <button
                 className="btn product-form__btn --checkout"
-                aria-label="Add to cart"
+                aria-label={addLabel}
                 type="submit"
-                disabled={catalogLoading || !commerceProduct || !selectedVariant?.inStock}
+                disabled={cannotAdd}
               >
                 <span className="btn__bg" aria-hidden="true" />
                 <span className="btn__label" aria-hidden="true">
-                  {catalogLoading ? "Checking…" : !commerceProduct ? "Commerce unavailable" : added ? "Added to cart" : "Add to cart"}
+                  {addLabel}
                 </span>
               </button>
               <button className="btn product-form__btn --soldout" disabled aria-label="Sold out" style={{ display: "none" }}>
@@ -371,9 +359,10 @@ export function ProductDetail({ product, recommendations = [], initialColor }: {
       ) : null}
 
       {clientReady ? createPortal(<aside className="mobile-purchase-bar customer-product__purchase-bar" aria-label="Quick add selected product">
+        {process.env.NEXT_PUBLIC_PORTFOLIO_DEMO === "true" && <small className="quick-demo">Portfolio demo · No real purchases</small>}
         <div><strong>{displayProduct.name}</strong><span>{color} / {size} · {formatMoney(displayedPrice, commerceProduct?.currency ?? product.currency)}</span></div>
-        <button type="button" disabled={catalogLoading || !commerceProduct || !selectedVariant?.inStock} onClick={() => void handleAdd()}>
-          {added ? "Added" : "Add to cart"}
+        <button type="button" disabled={cannotAdd} onClick={() => void handleAdd()}>
+          {addLabel}
         </button>
       </aside>, document.body) : null}
     </main>

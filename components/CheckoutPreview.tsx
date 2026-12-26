@@ -170,26 +170,29 @@ type Quote = {
 
 export function CheckoutPreview() {
   const router = useRouter();
-  const { state: authState, user, apiFetch, logout, demoLogin } = useCustomerAuth();
+  const { state: authState, user, apiFetch, logout, demoLogin, mergeFailed, retryMerge } = useCustomerAuth();
   const {
     lines,
     subtotal,
     currency,
     loading: cartLoading,
+    error: cartError,
     refreshCart,
   } = useCart();
 
   const portfolio = process.env.NEXT_PUBLIC_PORTFOLIO_DEMO === "true";
   const demoStarted = useRef(false);
+  const [loginFailed, setLoginFailed] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   useEffect(() => {
-    if (portfolio && authState === "unauthenticated" && !demoStarted.current) {
+    if (portfolio && authState === "unauthenticated" && !loginFailed && !demoStarted.current) {
       demoStarted.current = true;
-      void demoLogin("CUSTOMER").catch(() => { demoStarted.current = false; });
+      void demoLogin("CUSTOMER").catch(() => { demoStarted.current = false; setLoginFailed(true); });
     }
-  }, [portfolio, authState, demoLogin]);
+  }, [portfolio, authState, demoLogin, loginFailed]);
   const [email, setEmail] = useState(portfolio ? "visitor@altura.example" : "");
   const [country, setCountry] = useState(
-    () => storedCountryCode(store.countryCode) as typeof store.countryCode,
+    () => (portfolio ? "EG" : storedCountryCode(store.countryCode)) as typeof store.countryCode,
   );
   const [firstName, setFirstName] = useState(portfolio ? "Demo" : "");
   const [lastName, setLastName] = useState(portfolio ? "Runner" : "");
@@ -315,7 +318,9 @@ export function CheckoutPreview() {
   currentQuoteKey.current = quoteKey;
   const quote = quoted?.key === quoteKey ? quoted.data : null;
   const quoteError = quoteFailure?.key === quoteKey ? quoteFailure.message : "";
+  const sessionReady = !mergeFailed && (!portfolio || isSignedIn);
   const canQuote =
+    sessionReady &&
     hasAddress &&
     Boolean(email.trim() && shippingMethodId && lines.length) &&
     authState !== "loading" &&
@@ -324,7 +329,7 @@ export function CheckoutPreview() {
   useEffect(() => {
     let cancelled = false;
     setShippingMethods([]);
-    if (!lines.length || authState === "loading" || cartLoading) return;
+    if (!sessionReady || !lines.length || authState === "loading" || cartLoading) return;
     void request<{ methods: ShippingMethod[] }>("/checkout/shipping-methods", {
       method: "POST",
       body: JSON.stringify({ countryCode: country }),
@@ -333,6 +338,7 @@ export function CheckoutPreview() {
         if (cancelled) return;
         setShippingError("");
         setShippingMethods(r.methods);
+        if (!r.methods.length) setShippingError("No delivery options for this country. Choose another destination.");
         setShippingMethodId((current) =>
           r.methods.some((method) => method.id === current)
             ? current
@@ -347,7 +353,7 @@ export function CheckoutPreview() {
     return () => {
       cancelled = true;
     };
-  }, [authState, country, cartSignature, cartLoading, request, lines.length]);
+  }, [authState, country, cartSignature, cartLoading, request, lines.length, sessionReady]);
 
   useEffect(() => {
     if (!canQuote) return;
@@ -579,6 +585,23 @@ export function CheckoutPreview() {
     }
   }
 
+  if (mergeFailed || loginFailed || (!lines.length && cartError && !cartLoading)) {
+    return <main className="bchk customer-checkout">
+      <CheckoutHeader />
+      <div className="customer-checkout__empty">
+        <p role="alert">{mergeFailed ? "We couldn't combine your bag with your account." :
+          loginFailed ? "We couldn't start a demo session." : "We couldn't load your bag."}</p>
+        <button type="button" className="cart-checkoutBtn" disabled={retrying} onClick={async () => {
+          setRetrying(true);
+          try {
+            if (loginFailed) setLoginFailed(false);
+            else if (!mergeFailed || await retryMerge()) await refreshCart();
+          } finally { setRetrying(false); }
+        }}>Try again</button>
+      </div>
+    </main>;
+  }
+
   if (!lines.length && !quote) {
     return (
       <main className="bchk customer-checkout">
@@ -622,7 +645,7 @@ export function CheckoutPreview() {
         </Link>
         <h1>Checkout</h1>
         <p className="customer-order__muted">
-          {portfolio ? "Demo checkout uses synthetic delivery details and a fixed test card. No charges, deliveries, or emails are sent." : "Complete your delivery details and choose how you would like to pay."}
+          {portfolio ? "This demo ships within Egypt only. Use the sample address and test card. No charges, deliveries or emails are sent." : "Complete your delivery details and choose how you would like to pay."}
         </p>
       </div>
       <div className="bchk-layout">
@@ -715,8 +738,10 @@ export function CheckoutPreview() {
               </h2>
               <div className="balmoral-profile__card customer-order__card customer-checkout__address">
                 <Field className="bchk-field--select">
-                  <label>Country/Region</label>
+                  <label htmlFor="shipping-country">Country/Region</label>
                   <select
+                    id="shipping-country"
+                    disabled={portfolio}
                     value={country}
                     onChange={(e) => {
                       setCountry(e.target.value as typeof country);
@@ -725,9 +750,11 @@ export function CheckoutPreview() {
                     }}
                   >
                     <option value="EG">Egypt</option>
+                    {!portfolio && <>
                     <option value="SV">El Salvador</option>
                     <option value="US">United States</option>
                     <option value="CA">Canada</option>
+                    </>}
                   </select>
                   <ChevronDown />
                 </Field>
@@ -996,7 +1023,7 @@ export function CheckoutPreview() {
             <button
               type="submit"
               className="bchk-pay"
-              disabled={busy || !quote}
+              disabled={busy || !quote || !sessionReady}
             >
               {busy
                 ? "Processing…"

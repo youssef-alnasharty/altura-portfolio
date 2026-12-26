@@ -11,6 +11,7 @@ const { PrismaClient } = require('../backend/node_modules/@prisma/client');
 const backend = path.resolve(__dirname, '../backend');
 const secret = () => randomBytes(32).toString('hex');
 const pgBin = process.env.ALTURA_QA_PG_BIN || path.resolve(backend, '../tools/postgresql/bin');
+const benchmark = process.argv.includes('--catalog-benchmark');
 const pgPort = 5458;
 const apiPort = 4598;
 const base = 'http://127.0.0.1:' + apiPort + '/api/v1/';
@@ -73,7 +74,8 @@ async function main() {
       '-l',
       path.join(tmp, 'pg.log'),
       '-o',
-      '-h 127.0.0.1 -p ' + pgPort + " -c unix_socket_directories='' -c log_parameter_max_length=0",
+      '-h 127.0.0.1 -p ' + pgPort + " -c unix_socket_directories='' -c log_parameter_max_length=0" +
+        (benchmark ? ' -c log_min_duration_statement=0' : ''),
     );
     started = true;
     run(process.execPath, ['node_modules/prisma/build/index.js', 'migrate', 'deploy']);
@@ -105,6 +107,10 @@ async function main() {
     });
     assert.equal(login.status, 200);
     assert.equal(api.exitCode, null);
+    if (benchmark) {
+      await require('./benchmark-catalog.cjs')({ db, env, tmp, base });
+      return;
+    }
     await verify(db, { Authorization: 'Bearer ' + login.body.accessToken }, env, retryCount);
   } finally {
     if (api && api.exitCode === null)
@@ -502,6 +508,7 @@ async function verify(db, admin, env, retryCount) {
   assert.equal((await place(next)).status, 201);
   assert.deepEqual(await stock(last), [1, 1]);
   await assert.rejects(setStock(last, 0), /Inventory_reserved_within_quantity|23514/);
+  await require('./verify-catalog.cjs')(db, request, admin);
   console.log('PASS: checkout, replay, stock, ownership, mock payment and expiry');
 }
 
@@ -511,7 +518,7 @@ main().catch((error) => {
   console.error(
     error.stack
       ?.split('\n')
-      .filter((l) => l.includes('verify-checkout-integrity.cjs'))
+      .filter((l) => l.includes('verify-checkout-integrity.cjs') || l.includes('benchmark-catalog.cjs'))
       .join('\n'),
   );
   process.exitCode = 1;

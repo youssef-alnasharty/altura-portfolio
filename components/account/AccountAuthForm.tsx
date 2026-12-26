@@ -12,6 +12,7 @@ import type { CustomerUser } from "./CustomerAuthProvider";
 export function AccountAuthForm({ mode }: { mode: "login" | "register" }) {
   const router = useRouter();
   const params = useSearchParams();
+  const portfolio = process.env.NEXT_PUBLIC_PORTFOLIO_DEMO === "true";
   const { login, demoLogin, register } = useCustomerAuth();
   const registerMode = mode === "register";
   const [email, setEmail] = useState("");
@@ -51,7 +52,7 @@ export function AccountAuthForm({ mode }: { mode: "login" | "register" }) {
       const adminDestination = next === "/admin" || next.startsWith("/admin/");
       router.replace(role === "ADMIN" ? (adminDestination ? next : "/admin") : (adminDestination ? "/account" : next));
     } catch {
-      setError("Demo sign-in is temporarily unavailable. Please try again or use your own account.");
+      setError("Demo sign-in is temporarily unavailable. Please try again.");
     } finally { pending.current = false; setBusy(false); setOpeningDemo(null); }
   }
 
@@ -109,8 +110,8 @@ export function AccountAuthForm({ mode }: { mode: "login" | "register" }) {
       </header>
       <div className="balmoral-auth__center">
         <div className="balmoral-auth__card balmoral-auth__card--explicit">
-          <h1 className="balmoral-auth__title">{registerMode ? "Create account" : "Sign in"}</h1>
-          <p className="balmoral-auth__subtitle">{registerMode ? "Join ALTURA to save your details and track your orders." : "Welcome back. Sign in with your email and password."}</p>
+          <h1 className="balmoral-auth__title">{portfolio ? "Explore ALTURA" : registerMode ? "Create account" : "Sign in"}</h1>
+          <p className="balmoral-auth__subtitle">{portfolio ? "Choose a demo role. No password or personal details needed." : registerMode ? "Join ALTURA to save your details and track your orders." : "Welcome back. Sign in with your email and password."}</p>
           {process.env.NEXT_PUBLIC_PORTFOLIO_DEMO !== "true" && <form className="balmoral-auth__form" onSubmit={handleSubmit} noValidate aria-busy={busy}>
             <label className="balmoral-auth__label" htmlFor="balmoral-email">Email</label>
             <div className="balmoral-auth__inputBox">
@@ -147,12 +148,14 @@ export function AccountAuthForm({ mode }: { mode: "login" | "register" }) {
             </button>
           </form>}
           {process.env.NEXT_PUBLIC_PORTFOLIO_DEMO === "true" && error ? <p className="balmoral-auth__error" role="alert">{error}</p> : null}
+          {!portfolio && <>
           {!registerMode ? <Link href="/account/forgot-password" className="customer-auth__forgot">Forgot password?</Link> : null}
           <p className="balmoral-auth__switch">
             {registerMode ? "Already have an account? " : "New to ALTURA? "}
             <Link href={`${registerMode ? "/account/login" : "/account/register"}${modeQuery}`}>{registerMode ? "Sign in" : "Create account"}</Link>
           </p>
           {registerMode ? <p className="balmoral-auth__terms">By creating an account, you agree to our <Link href="/info/terms-policies" className="balmoral-auth__link">Terms of service</Link>.</p> : null}
+          </>}
           {(!registerMode || process.env.NEXT_PUBLIC_PORTFOLIO_DEMO === "true") && demoRoles.length > 0 ? <section className="customer-auth__demo" aria-labelledby="demo-login-title" aria-busy={openingDemo !== null}>
             <h2 id="demo-login-title">Try the demo</h2>
             <p>{process.env.NEXT_PUBLIC_PORTFOLIO_DEMO === "true" ? "Explore with your own temporary customer account or a read-only admin session." : "Explore ALTURA with a shared demo account."}</p>

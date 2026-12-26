@@ -29,7 +29,9 @@ export function CartPage() {
         <div className="customer-cart__heading">
           <div>
             <h1 id="customer-cart-title">Cart</h1>
-            <p>Review your items before checkout.</p>
+            <p>{process.env.NEXT_PUBLIC_PORTFOLIO_DEMO === "true"
+              ? "Portfolio demo · No real purchases or charges."
+              : "Review your items before checkout."}</p>
           </div>
           <Link href="/collections/shopall" className="customer-cart__continue">
             Continue shopping →

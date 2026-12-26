@@ -20,6 +20,12 @@ In six isolated PostgreSQL rounds, each batch of 100 concurrent checkout request
 
 For a quick demo, pick an available size, change the quantity, refresh, then open checkout. Review the total, select **Simulate payment** and match the confirmation number in **Account → Orders**. The public portfolio uses a temporary customer and a read-only admin. No card or personal data is needed.
 
+## How does ALTURA know a size is available?
+
+Stock must belong to the selected colour and size. A fully reserved Bone/M stays unavailable even when Bone/S is on the shelf. The catalog query now filters stock before loading product details. On a local fixture of 1,000 active products, median p95 for the first five in-stock products fell from 129 ms to 21 ms. The benchmark used sequential requests and synthetic data.
+
+[Raw samples and reproduction](docs/CV_EVIDENCE.md#local-catalog-benchmark) · [Stock comparisons](scripts/verify-catalog.cjs) · [Eight-width checkout test](scripts/verify-storefront.cjs)
+
 ## How it works
 
 React components in [components](components/) handle product options, gallery controls and the cart. The [NestJS service](backend/) uses Prisma and PostgreSQL for commerce data. The project uses Balmoral Running as a design reference.

@@ -20,6 +20,8 @@
     "cloud:demo": "docker compose up --build -d",
     "qa:cloud-bootstrap": "node scripts/verify-cloud-bootstrap.cjs",
     "prebuild": "node scripts/sync-demo-catalog.cjs",
+    "qa:storefront": "node scripts/verify-portfolio-production.cjs --storefront",
+    "qa:catalog:bench": "node scripts/verify-checkout-integrity.cjs --catalog-benchmark",
     "qa:checkout": "node scripts/verify-checkout-integrity.cjs",
     "qa:portfolio": "node scripts/verify-portfolio-production.cjs",
     "qa:source": "node scripts/check-portfolio-source.cjs"

@@ -29,6 +29,8 @@ type AuthState = "loading" | "authenticated" | "unauthenticated";
 
 type CustomerAuthContextValue = {
   state: AuthState;
+  mergeFailed: boolean;
+  retryMerge: () => Promise<boolean>;
   user: CustomerUser | null;
   login: (email: string, password: string) => Promise<CustomerUser>;
   demoLogin: (role: CustomerUser['role']) => Promise<CustomerUser>;
@@ -45,6 +47,7 @@ const CustomerAuthContext = createContext<CustomerAuthContextValue | null>(null)
 
 
 export function CustomerAuthProvider({ children }: { children: React.ReactNode }) {
+  const [mergeFailed, setMergeFailed] = useState(false);
   const [state, setState] = useState<AuthState>("loading");
   const [user, setUser] = useState<CustomerUser | null>(null);
   const accessToken = useRef<string | null>(null);
@@ -85,8 +88,18 @@ export function CustomerAuthProvider({ children }: { children: React.ReactNode }
   const mergeCommerceSession = useCallback(async (token: string) => {
     try {
       await commerceFetch<void>("/commerce-session/merge", { method: "POST", headers: { Authorization: `Bearer ${token}` } });
-    } catch { /* Transport logs the failure; authentication remains successful. */ }
+      setMergeFailed(false);
+      return true;
+    } catch {
+      setMergeFailed(true);
+      return false;
+    }
   }, []);
+
+  const retryMerge = useCallback(async () => {
+    if (user?.role !== "CUSTOMER" || !accessToken.current) return false;
+    return mergeCommerceSession(accessToken.current);
+  }, [user, mergeCommerceSession]);
 
   useEffect(() => { void refresh().catch(() => undefined); }, [refresh]);
 
@@ -124,6 +137,7 @@ export function CustomerAuthProvider({ children }: { children: React.ReactNode }
 
   // Call only after the backend confirms session revocation.
   const clearLocalSession = useCallback(() => {
+    setMergeFailed(false);
     accessToken.current = null; setUser(null); setState("unauthenticated");
   }, []);
 
@@ -154,7 +168,7 @@ export function CustomerAuthProvider({ children }: { children: React.ReactNode }
     clearLocalSession();
   }, [apiFetchImpl, clearLocalSession]);
 
-  const value = useMemo(() => ({ state, user, login, demoLogin, register, logout, logoutAll, clearLocalSession, apiFetch: apiFetchImpl, refresh }), [state, user, login, demoLogin, register, logout, logoutAll, clearLocalSession, apiFetchImpl, refresh]);
+  const value = useMemo(() => ({ state, mergeFailed, retryMerge, user, login, demoLogin, register, logout, logoutAll, clearLocalSession, apiFetch: apiFetchImpl, refresh }), [state, mergeFailed, retryMerge, user, login, demoLogin, register, logout, logoutAll, clearLocalSession, apiFetchImpl, refresh]);
   return <CustomerAuthContext.Provider value={value}>{children}</CustomerAuthContext.Provider>;
 }
 

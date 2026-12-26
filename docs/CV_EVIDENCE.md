@@ -1,4 +1,4 @@
-# Checkout integrity evidence
+# Checkout and storefront evidence
 
 **Initial checkout implementation** [c3139b3](https://github.com/youssef-alnasharty/altura-portfolio/commit/c3139b38914324fc6900421e7f1fa1a774887373) on 26 December 2026. [Pull request and checks](https://github.com/youssef-alnasharty/altura-portfolio/pull/2). The workflow was added in [6d4522a](https://github.com/youssef-alnasharty/altura-portfolio/commit/6d4522a68664a0f9997e0dd796377b5c231b60c8).
 
@@ -18,7 +18,7 @@
 
 ## Method and limits
 
-Linux x64, Node 24.24.0, npm 11.21.3, Prisma 6.19.3, PostgreSQL 17.12 over loopback, Playwright 1.63 and Chromium 158 for local verification. CI installs its own browser. All customers, prices and inventory were fixtures. No traffic was generated against a deployed checkout.
+Linux x64, Node 24.24.0, npm 11.21.3, Prisma 6.19.3, PostgreSQL 17.12 over loopback, Playwright 1.63 and Chromium 158 for local verification. CI installs its own browser. All customers, prices and inventory were fixtures. All contention, fault injection and performance tests used private local clusters. The separate public smoke checks below used ordinary demo sessions.
 
 Each load batch uses a separate active SKU, 100 prefilled guest carts, unique cookies, 100 independent keys and one unit per request. Requests start together through HTTP, with a connection limit of 12 and no client retries. The test compares returned order numbers with stored orders, line quantities, balances and purchase movements. Three batches reserve card orders (10 on hand, 10 held). Three commit cash-on-delivery orders (0 on hand, 0 held, 10 purchase movements). No overselling was observed under that workload. It does not measure sustained throughput or production traffic.
 
@@ -71,3 +71,84 @@ The API checks generate local secrets and use a private empty cluster. The brows
 - Client totals are rejected. A quote version represents the agreed terms and expires after ten minutes. The server recalculates prices and checks inventory before any order write.
 - A hold is not a sale. A capture processed after expiry goes to review, even if the maintenance task has not run. Cleanup is bounded and does not promise instant release at the exact deadline.
 - The SQL constraint rejects negative reservations and holds above the physical quantity. Before applying the migration to any existing database, check for rows violating these conditions. Resolve discrepancies from order history rather than clamping balances.
+
+## Phase 1 deployment check
+
+[Main commit 125ba6e](https://github.com/youssef-alnasharty/altura-portfolio/commit/125ba6e342d0e6ef3b12963dd3d5689fb0c45fdd) passed [GitHub Actions](https://github.com/youssef-alnasharty/altura-portfolio/actions/runs/52023072986) and both Vercel builds. On 27 December 2026, the inventory constraint from the committed [migration](../backend/prisma/migrations/20261226183000_inventory_bounds/migration.sql) was rehearsed on a temporary Neon branch and applied to the demo database through Neon. The migration record was inserted in the same transaction with the file checksum. Verification found one validated constraint, one matching migration record, nine completed migrations, no failed migrations and no invalid rows among 192 inventory records.
+
+The [public demo](https://altura-portfolio-joujou.vercel.app/) smoke check after the migration used Meridian T-Shirt, Bone, M, one unit. Health returned 200. The versioned quote succeeded after an early 400 during sign-in. Order creation, mock initialization and mock completion returned 201. The confirmation number was visible in order history. The early request prompted the session and merge checks in the subsequent storefront change. No real payment was made.
+
+## Size, stock and the purchase journey
+
+Measured 27 December 2026. The [baseline](https://github.com/youssef-alnasharty/altura-portfolio/commit/125ba6e342d0e6ef3b12963dd3d5689fb0c45fdd) includes checkout integrity. The [catalog change](https://github.com/youssef-alnasharty/altura-portfolio/commit/149c50846bd4b23fd409f2a3e51264e65106d918) narrows stock queries to matching variants. The [storefront and test change](https://github.com/youssef-alnasharty/altura-portfolio/commit/d1f8b121c4afddbf04ebce51dddf089dac8cad6e) adds the customer flow and a repeatable benchmark.
+
+### What failed
+
+A shopper selecting Bone in M could see a result because another size or colour had stock. With implicit conversion, a nonempty query string such as `false` could become true. The previous list endpoint also read all matching products and their relations into Node before filtering stock and slicing the page.
+
+The [catalog service](../backend/src/modules/catalog/catalog.service.ts) applies colour, size, active status and the comparison between physical and reserved stock to the **same variant**. For `inStock=false`, a matching variant must exist and none of the matches may be sellable. Missing inventory cannot be sold. The API rejects ambiguous boolean input. The page and count share a repeatable-read snapshot and the final sort key is a unique ID. Separate page requests can still see intervening commits.
+
+On the collection page, the first size choice defaults to **In stock**. A shopper can switch to **All** or **Sold out**. The page requests availability for up to 50 unique product slugs per batch, only when filtering. It ignores superseded responses, carries the selected size and colour into the product URL and disables unavailable sizes on the detail page. The server rechecks stock during checkout. A filter result never reserves a unit.
+
+### Verification
+
+| Command | Checks and outcomes |
+| --- | --- |
+| `npm run qa:checkout` | [72 public and admin comparisons](../scripts/verify-catalog.cjs) against an independent fixture calculation. Three colour options × four size options × three stock modes × two endpoints. Includes fully reserved, zero, inactive and missing balances. Five sort modes with tied values, empty final pages, malformed filters, duplicate slugs and a batch over 50 also checked. |
+| `npm run qa:storefront` | [Eight Playwright journeys](../scripts/verify-storefront.cjs) from the product selection through demo sign-in and order history. Each produced one order line for one unit, one paid mock payment and one matching minus-one movement in PostgreSQL. Every observed quote in these runs returned 201. |
+| Same command | Product, collection, sign-in, cart and checkout at 320, 360, 390, 430, 768, 1024, 1280 and 1440 CSS pixels wide, all 844 high. Zero horizontal overflow in 40 layout checks and six additional collection resizes around 768 in both directions. Add and checkout controls were clicked without force. |
+| Same command | Keyboard entry, Tab, Escape, focus return, stale availability responses and retries after unavailable product, filter, cart or merge requests. A fully reserved Bone/M stayed out of available results while another size remained available. No customer quote was requested during the simulated failed merge. |
+| Same command | axe-core 4.14.1 reported zero violations in 10 scans across the five views at 390 and 1440, using the WCAG 2.0 and 2.1 A/AA tags. This sample excludes manual screen reader review, other engines, physical phones and other page states. |
+| `npm run qa:portfolio` | Separate browser and API regression run with the default demo limits, including cart merge, updated totals, ownership, restart, restricted admin access and cleanup. |
+
+Use the clean setup above. On Linux x64 run `npm --prefix .github/qa ci` to install the pinned QA dependencies, including axe-core. Run the browser commands **one at a time** on the production frontend build. Only the isolated eight-browser suite sets login and refresh limits to 8 and 48 for the shared local IP. Public limits are unchanged. Browser runs use synthetic data. There is no completion-time claim for first-time visitors.
+
+The ten-scan result above was first obtained locally. The [first GitHub run](https://github.com/youssef-alnasharty/altura-portfolio/actions/runs/52025092163) completed all eight purchases but flagged the sign-in page’s Back to shop link at 390 pixels. The follow-up uses the primary text colour for that link and waits for the route entrance animation to finish before measuring. It retains the same pages, widths, axe rules and zero-violation assertion. See [the latest PR checks](https://github.com/youssef-alnasharty/altura-portfolio/pull/3/checks) for the independent result.
+
+### Local catalog benchmark
+
+Both versions served `GET /api/v1/catalog/products?limit=5&inStock=true` on loopback. Each used the same PostgreSQL 17.12 cluster and a 12-connection pool, Node 24.24.0, Prisma 6.19.3 and statement logging. We ran the original nine active products first. The larger fixture added 991 products with one available Bone/M variant each. Each response had to return HTTP 200, the expected total and the first five slugs in order. The separate matrix above exercises unavailable variants.
+
+| Active products | Median p50 before → after (ms) | Median p95 before → after (ms) | Average SELECTs per request |
+| ---: | ---: | ---: | ---: |
+| 9 | 12.241 → 10.905 | 17.845 → 14.455 | 9 → 10 |
+| 1,000 | 99.360 → 14.935 | 129.174 → 20.994 | 9 → 10 |
+
+[Initial samples](benchmarks/catalog-initial.json) cover 1,200 measured requests with zero failed assertions. The versions alternated A/B, B/A, A/B. Each block used ten warmups and 100 timed sequential requests. Times include parsing JSON. Sort each block's `raw` array and take positions 50 and 95, counting from one. The table gives the median of the three round results for each version and size. These measurements describe a single reader and a warm local database.
+
+In a separate `EXPLAIN (ANALYZE, BUFFERS)` pass over the captured Prisma SELECTs at 1,000 products, product rows returned fell from 1,000 to five. Variant and inventory rows each fell from 1,078 to 49. The explicit count added a SELECT and the sum of root-node shared block hits rose from 55 to 106. Less data passed to Prisma and Node. These figures do not establish lower database I/O, production latency, concurrent throughput or a need for Redis or a new index.
+
+[Repeat samples](benchmarks/catalog-repeat.json) come from the checked-in runner using the test environment while browser QA also ran on the host. All 1,200 measured requests passed again. Median p95 changed from 31.062 to 20.321 ms at nine products and from 213.541 to 25.878 ms at 1,000. The first run used development mode and separate local instrumentation for the plans. Keep the runs separate because host load and instrumentation affect the absolute timings.
+
+### Reproduce the comparison
+
+Start with the clean setup above and a full Git checkout. Stop other local QA processes. Ports 5458, 4598 and 4599 must be free. The [runner](../scripts/benchmark-catalog.cjs) starts both API builds against a new disposable database, applies the migrations and seeds the fixture through its parent harness. The baseline path must refer to a trusted build. No external database or API target is accepted.
+
+```bash
+git worktree add --detach ../altura-baseline 125ba6e342d0e6ef3b12963dd3d5689fb0c45fdd
+npm --prefix ../altura-baseline/backend ci
+npm --prefix ../altura-baseline/backend run prisma:generate
+npm --prefix ../altura-baseline/backend run build
+npm --prefix backend run build
+ALTURA_QA_BASELINE_DIST="$PWD/../altura-baseline/backend/dist" \
+  npm run --silent qa:catalog:bench > ../catalog-results.json
+```
+
+Read the block summaries on stderr and the JSON sample arrays from stdout. Compare the direction and correctness of results. Timings vary between machines. The regular CI jobs enforce correctness and leave wall-clock benchmarking opt-in.
+
+### Suggested résumé lines
+
+**Full stack**
+
+- Built a Next.js and NestJS checkout with server-priced orders and transactional PostgreSQL stock reservations.
+- Verified checkout across eight viewport widths, matching each order to its history entry and a single inventory deduction.
+
+**Frontend**
+
+- Built size and colour filters that discard stale stock responses and keep sold-out variants out of the cart.
+- Tested five shopping views at eight widths with Playwright and found no violations in ten targeted axe scans.
+
+**Backend**
+
+- Verified 10 orders and zero oversold units per 100 concurrent requests for 10 units across six PostgreSQL test runs.
+- Reduced local catalog API p95 from 129 ms to 21 ms on 1,000 synthetic products by filtering stock before loading page details.

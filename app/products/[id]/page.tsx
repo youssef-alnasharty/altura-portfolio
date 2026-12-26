@@ -22,7 +22,7 @@ export async function generateMetadata({ params }: { params: Promise<{ id: strin
 
 export default async function ProductPage({ params, searchParams }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ color?: string }>;
+  searchParams: Promise<{ color?: string; size?: string }>;
 }) {
   const [{ id }, query] = await Promise.all([params, searchParams]);
   const product = await findProduct(id);
@@ -48,6 +48,6 @@ export default async function ProductPage({ params, searchParams }: {
   return <>
     <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: serializeJsonLd(productJsonLd) }} />
     <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: serializeJsonLd(breadcrumbJsonLd([{ name: 'Home', path: '/' }, { name: 'Shop All', path: '/collections/shopall' }, { name: product.name, path: `/products/${encodeURIComponent(product.id)}` }])) }} />
-    <ProductDetail product={product} recommendations={recommendations} initialColor={query.color} />
+    <ProductDetail product={product} recommendations={recommendations} initialColor={query.color} initialSize={query.size} />
   </>;
 }
