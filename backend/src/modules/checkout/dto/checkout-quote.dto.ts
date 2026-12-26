@@ -1,5 +1,5 @@
 import { Transform, Type } from 'class-transformer';
-import { IsEmail, IsOptional, IsString, MaxLength, ValidateNested } from 'class-validator';
+import { IsDefined, IsEmail, IsOptional, IsString, MaxLength, ValidateNested } from 'class-validator';
 import { CheckoutAddressDto } from './checkout-address.dto';
 
 export class CheckoutQuoteDto {
@@ -15,6 +15,7 @@ export class CheckoutQuoteDto {
   @MaxLength(32)
   phone?: string;
 
+  @IsDefined()
   @ValidateNested()
   @Type(() => CheckoutAddressDto)
   shippingAddress!: CheckoutAddressDto;

@@ -1,3 +1,4 @@
+import { OrdersService } from "../orders/orders.service";
 import { ConfigService } from "@nestjs/config";
 import { Prisma } from "@prisma/client";
 import { DiscountsService } from "../discounts/discounts.service";
@@ -43,6 +44,7 @@ function setup(quantity: number) {
     new ConfigService(),
     shipping,
     discounts,
+    new OrdersService(db),
   );
   jest
     .spyOn(service as any, "loadSnapshot")

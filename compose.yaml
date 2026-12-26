@@ -1,7 +1,7 @@
 name: altura-demo
 services:
   initialize:
-    image: node:22-bookworm-slim
+    image: node:24-bookworm-slim
     command: ["node", "/bootstrap/demo-bootstrap.cjs"]
     environment:
       COMMERCE_PROXY_KEY_DIR: /run/visitor
@@ -10,7 +10,7 @@ services:
       - demo-secrets:/run/altura
       - demo-visitor-key:/run/visitor
   database:
-    image: postgres:16-bookworm
+    image: postgres:${ALTURA_POSTGRES_MAJOR:-16}-bookworm
     environment:
       POSTGRES_DB: altura_demo
       POSTGRES_USER: altura

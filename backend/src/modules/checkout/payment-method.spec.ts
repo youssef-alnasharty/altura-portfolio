@@ -16,7 +16,7 @@ describe('checkout payment method compatibility', () => {
   test('explicit CARD replays the legacy omitted-method hash; changing to COD conflicts before any write', async () => {
     const order: any = { id: 'order', userId: 'user', orderNumber: 'ALT-CARD', subtotal: 100, discountTotal: 0, shippingTotal: 18, taxTotal: 0, grandTotal: 118, items: [], addresses: [], payments: [], shipments: [] };
     const prisma = { order: { findUnique: jest.fn().mockResolvedValue(order) }, $transaction: jest.fn() };
-    const service = new CheckoutService(prisma as any, new ConfigService(), {} as any, {} as any);
+    const service = new CheckoutService(prisma as any, new ConfigService(), {} as any, {} as any, {} as any);
     const legacy = { email: 'synthetic@example.invalid' } as PlaceOrderDto;
     order.idempotencyFingerprint = (service as any).fingerprint({ owner: { userId: 'user' }, payload: legacy });
     await expect(service.placeOrder({ userId: 'user' }, legacy, 'old-key')).resolves.toMatchObject({ idempotentReplay: true });

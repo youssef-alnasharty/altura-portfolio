@@ -116,7 +116,7 @@ See `docs/CART_WISHLIST_API.md` and `docs/PHASE4_REPORT.md`.
 - order-number + email tracking lookup foundation
 - local Standard/Express shipping seed
 
-See `docs/CHECKOUT_ORDERS_API.md` and `docs/PHASE5_REPORT.md`.
+See [checkout contracts](docs/CHECKOUT_ORDERS_API.md) and [integration evidence](../docs/CV_EVIDENCE.md).
 
 ### Phase 6
 
@@ -160,6 +160,6 @@ Historical phase checks and BAT setup scripts remain available, but some perform
 - The customer storefront uses the commerce API for catalog, cart, wishlist and checkout. Static presentation assets and explicitly labelled catalog fallback previews remain.
 - Product image records point at the existing Next.js `/public/products/...` URLs.
 - Replace JWT secrets before any real deployment.
-- Automatic background scheduling of reservation cleanup is still future work.
+- The portfolio maintenance route runs on a daily schedule. Stock conflicts also trigger bounded cleanup of expired reservations for the affected variant. A 30-minute TTL is not a guarantee of immediate background release.
 - Real Stripe/Paymob sandbox calls require your own provider credentials; `.env.example` contains no secrets.
 - No deployment is performed by this project.

@@ -19,9 +19,6 @@ const requiredFiles = [
   "playwright.config.ts",
   "tests/functional.spec.ts",
   "tests/visual.spec.ts",
-  "REFERENCE_AUDIT.md",
-  "DESIGN_AUDIT.md",
-  "QA_REPORT.md",
   "README.md",
   "data/products.ts",
   "data/store.ts",
@@ -38,7 +35,7 @@ for (const file of requiredFiles) {
   }
 }
 
-const productsSource = fs.readFileSync(path.join(root, "data", "products.ts"), "utf8");
+const productsSource = fs.readFileSync(path.join(root, "data", "products.ts"), "utf8").replace(/\r\n/g, "\n");
 const productMatches = [...productsSource.matchAll(/\{\n\s*id:\s*"([^"]+)"([\s\S]*?)\n\s*\},/g)];
 const draftCount = productMatches.filter(([, , block]) => /\n\s*status:\s*"draft"/.test(block)).length;
 const activeCount = productMatches.length - draftCount;

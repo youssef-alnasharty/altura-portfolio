@@ -18,12 +18,18 @@ import {
 import { createHash, randomBytes } from "node:crypto";
 import { PrismaService } from "../../common/prisma/prisma.service";
 import { parseDuration } from "../../common/security/duration";
+import { retryTransaction } from "../../common/prisma/retry-transaction";
+import { OrdersService, UnavailableStock } from "../orders/orders.service";
 import { CommerceOwner } from "../carts/cart.types";
 import {
   DiscountsService,
   presentPromotionLine,
 } from "../discounts/discounts.service";
-import { orderInclude, presentOrder } from "../orders/order.presenter";
+import {
+  OrderRecord,
+  orderInclude,
+  presentOrder,
+} from "../orders/order.presenter";
 import { ShippingService } from "../shipping/shipping.service";
 import { CheckoutAddressDto } from "./dto/checkout-address.dto";
 import { CheckoutQuoteDto } from "./dto/checkout-quote.dto";
@@ -92,6 +98,7 @@ export class CheckoutService {
     private readonly config: ConfigService,
     private readonly shipping: ShippingService,
     private readonly discounts: DiscountsService,
+    private readonly orders: OrdersService,
   ) {
     this.reservationTtlMs = parseDuration(
       this.config.get<string>("CHECKOUT_RESERVATION_TTL", "30m"),
@@ -102,7 +109,9 @@ export class CheckoutService {
   }
 
   async shippingMethods(owner: CommerceOwner, countryCode: string) {
-    const snapshot = await this.loadSnapshot(this.prisma, owner);
+    const snapshot = await this.orders.withStockRecovery(() =>
+      this.loadSnapshot(this.prisma, owner),
+    );
     return {
       cartId: snapshot.cart.id,
       currency: snapshot.currency,
@@ -116,7 +125,9 @@ export class CheckoutService {
   }
 
   async quote(owner: CommerceOwner, dto: CheckoutQuoteDto) {
-    const snapshot = await this.loadSnapshot(this.prisma, owner);
+    const snapshot = await this.orders.withStockRecovery(() =>
+      this.loadSnapshot(this.prisma, owner),
+    );
     const email = await this.resolveEmail(this.prisma, owner, dto.email);
     const shipping = await this.shipping.resolveMethod(
       dto.shippingMethodId,
@@ -141,6 +152,14 @@ export class CheckoutService {
     );
 
     return {
+      quoteVersion: this.quoteVersion(
+        Date.now(),
+        owner,
+        dto,
+        snapshot,
+        totals,
+        discount.allocations,
+      ),
       cartId: snapshot.cart.id,
       email,
       currency: snapshot.currency,
@@ -171,6 +190,35 @@ export class CheckoutService {
     };
   }
 
+  // Optimistic version of the commercial terms. Availability can vary without
+  // changing a price. Stock is checked independently by the conditional update.
+  private quoteVersion(
+    issuedAt: number,
+    owner: CommerceOwner,
+    dto: CheckoutQuoteDto,
+    snapshot: CartSnapshot,
+    totals: ReturnType<CheckoutService["calculateTotals"]>,
+    allocations: unknown,
+  ) {
+    const digest = this.fingerprint({
+      issuedAt,
+      owner: owner.userId
+        ? { userId: owner.userId }
+        : { sessionId: owner.sessionId },
+      cart: snapshot.cart.id,
+      currency: snapshot.currency,
+      country: dto.shippingAddress.countryCode,
+      shipping: dto.shippingMethodId,
+      discount: dto.discountCode ?? null,
+      allocations,
+      totals: this.presentTotals(totals),
+      lines: snapshot.items
+        .map((i) => [i.variantId, i.quantity, i.unitPrice.toFixed(2)])
+        .sort(([a], [b]) => String(a).localeCompare(String(b))),
+    });
+    return issuedAt + "." + digest;
+  }
+
   async placeOrder(
     owner: CommerceOwner,
     dto: PlaceOrderDto,
@@ -182,23 +230,28 @@ export class CheckoutService {
     const cash = dto.paymentMethod === "CASH_ON_DELIVERY";
     // Preserve legacy CARD request fingerprints; COD is a distinct identity.
     const { paymentMethod, ...legacyPayload } = dto;
+    if (dto.quoteVersion === undefined) delete legacyPayload.quoteVersion;
     const fingerprint = this.fingerprint({
       owner: ownerFingerprint,
       payload: cash ? { ...legacyPayload, paymentMethod } : legacyPayload,
     });
-    const existing = await this.prisma.order.findUnique({
-      where: { idempotencyKey },
-      include: orderInclude,
-    });
-    if (existing) {
-      this.assertIdempotentMatch(existing, fingerprint, owner);
-      return { idempotentReplay: true, order: presentOrder(existing) };
-    }
+    const lookup = (db: Pick<Prisma.TransactionClient, "order">) =>
+      db.order.findUnique({ where: { idempotencyKey }, include: orderInclude });
+    const replay = (order: OrderRecord) => {
+      this.assertIdempotentMatch(order, fingerprint, owner);
+      return { idempotentReplay: true, order: presentOrder(order) };
+    };
+    const existing = await lookup(this.prisma);
+    if (existing) return replay(existing);
 
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    const submit = async () => {
       try {
-        const order = await this.prisma.$transaction(
+        return await this.prisma.$transaction(
           async (tx) => {
+            // Read the key in the same snapshot as the active cart. A successful
+            // concurrent submit removes the cart and publishes its order together.
+            const prior = await lookup(tx);
+            if (prior) return replay(prior);
             const snapshot = await this.loadSnapshot(tx, owner);
             const email = await this.resolveEmail(tx, owner, dto.email);
             const shipping = await this.shipping.resolveMethod(
@@ -231,7 +284,32 @@ export class CheckoutService {
                 "Cash on Delivery requires the configured EGP market",
               );
 
-            for (const item of snapshot.items) {
+            const issuedAt = Number(dto.quoteVersion?.split(".")[0]);
+            const age = Date.now() - issuedAt;
+            if (
+              !dto.quoteVersion ||
+              age < -5000 ||
+              age > 10 * 60_000 ||
+              dto.quoteVersion !==
+                this.quoteVersion(
+                  issuedAt,
+                  owner,
+                  dto,
+                  snapshot,
+                  totals,
+                  discount.allocations,
+                )
+            ) {
+              throw new ConflictException({
+                statusCode: 409,
+                code: "QUOTE_CHANGED",
+                message: "Review a fresh quote before placing this order.",
+              });
+            }
+            const sorted = [...snapshot.items].sort((a, b) =>
+              a.variantId.localeCompare(b.variantId),
+            );
+            for (const item of sorted) {
               const changed = await tx.$executeRaw`
                 UPDATE "Inventory"
                 SET "reservedQuantity" = "reservedQuantity" + ${item.quantity},
@@ -240,7 +318,8 @@ export class CheckoutService {
                   AND ("quantity" - "reservedQuantity") >= ${item.quantity}
               `;
               if (changed !== 1) {
-                throw new ConflictException(
+                throw new UnavailableStock(
+                  item.variantId,
                   `${item.sku} no longer has enough available stock`,
                 );
               }
@@ -384,38 +463,25 @@ export class CheckoutService {
               },
             });
 
-            return cash
-              ? tx.order.findUniqueOrThrow({
+            const saved = cash
+              ? await tx.order.findUniqueOrThrow({
                   where: { id: order.id },
                   include: orderInclude,
                 })
               : order;
+            return { idempotentReplay: false, order: presentOrder(saved) };
           },
           { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
         );
-
-        return { idempotentReplay: false, order: presentOrder(order) };
       } catch (error) {
-        const code = this.prismaErrorCode(error);
-        if (code === "P2002") {
-          const replay = await this.prisma.order.findUnique({
-            where: { idempotencyKey },
-            include: orderInclude,
-          });
-          if (replay) {
-            this.assertIdempotentMatch(replay, fingerprint, owner);
-            return { idempotentReplay: true, order: presentOrder(replay) };
-          }
-          if (attempt < 2) continue;
+        if (this.prismaErrorCode(error) === "P2002") {
+          const winner = await lookup(this.prisma);
+          if (winner) return replay(winner);
         }
-        if (code === "P2034" && attempt < 2) continue;
         throw error;
       }
-    }
-
-    throw new ConflictException(
-      "Checkout could not be completed safely; please retry",
-    );
+    };
+    return this.orders.withStockRecovery(() => retryTransaction(submit));
   }
 
   private async loadSnapshot(
@@ -473,7 +539,8 @@ export class CheckoutService {
       variant.inventory.quantity - variant.inventory.reservedQuantity,
     );
     if (availableQuantity < item.quantity) {
-      throw new ConflictException(
+      throw new UnavailableStock(
+        variant.id,
         `${variant.sku} only has ${availableQuantity} unit(s) available`,
       );
     }

@@ -1,3 +1,4 @@
+import { OrdersService } from '../orders/orders.service';
 import { CartStatus } from '@prisma/client';
 import { CartsService } from './carts.service';
 
@@ -38,7 +39,7 @@ describe('CartsService concurrent creation (P2002 retry)', () => {
     prisma.cart.create
       .mockRejectedValueOnce({ code: 'P2002' })
       .mockResolvedValueOnce(makeCart());
-    const service = new CartsService(prisma, config);
+    const service = new CartsService(prisma, config, new OrdersService(prisma));
 
     const result = await service.get({
       sessionId: 'session-1',
@@ -61,7 +62,7 @@ describe('CartsService concurrent creation (P2002 retry)', () => {
     };
     prisma.cart.create.mockRejectedValueOnce({ code: 'P2002' });
     prisma.cart.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce(makeCart({ userId: 'user-9', sessionId: null }));
-    const service = new CartsService(prisma, config);
+    const service = new CartsService(prisma, config, new OrdersService(prisma));
 
     const result = await service.get({ userId: 'user-9' });
 
@@ -79,7 +80,7 @@ describe('CartsService concurrent creation (P2002 retry)', () => {
       },
       productVariant: { findUnique: jest.fn() },
     };
-    const service = new CartsService(prisma, config);
+    const service = new CartsService(prisma, config, new OrdersService(prisma));
 
     await expect(service.get({ userId: 'user-9' })).rejects.toThrow('connection lost');
     expect(prisma.cart.create).toHaveBeenCalledTimes(1);

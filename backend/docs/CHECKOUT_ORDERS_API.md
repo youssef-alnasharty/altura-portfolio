@@ -1,4 +1,4 @@
-# Checkout + Orders API — Phase 5
+# Checkout and orders API
 
 Base URL: `/api/v1`
 
@@ -10,7 +10,7 @@ Checkout endpoints use optional authentication. A valid JWT uses the customer's 
 
 ```json
 {
-  "countryCode": "CA"
+  "countryCode": "EG"
 }
 ```
 
@@ -26,10 +26,10 @@ The server reads the real cart subtotal and returns active shipping methods for 
   "shippingAddress": {
     "recipientName": "Customer Name",
     "line1": "1 Example Street",
-    "city": "Toronto",
-    "region": "ON",
-    "postalCode": "M1M 1M1",
-    "countryCode": "CA"
+    "city": "Cairo",
+    "region": "Cairo",
+    "postalCode": "11511",
+    "countryCode": "EG"
   },
   "shippingMethodId": "<database shipping method id>",
   "discountCode": "OPTIONAL"
@@ -58,21 +58,33 @@ Required header:
 
 Use one new key for one checkout submission and reuse the same key for retries caused by network/time-out uncertainty.
 
-Body is the quote body plus optional:
+For a new order, copy `quoteVersion` from the quote response into the request along with the quote inputs. Validity lasts 10 minutes. This is an optimistic concurrency check. The database remains authoritative for pricing. The version covers the cart, owner, SKU quantities and prices, shipping method, country, currency, discount allocation and totals. The API additionally accepts an optional note and `paymentMethod` (default `CARD` or `CASH_ON_DELIVERY`).
+
+Example additional fields
 
 ```json
 {
+  "quoteVersion": "<exact quoteVersion from checkout/quote>",
+  "paymentMethod": "CASH_ON_DELIVERY",
   "customerNote": "Leave at reception"
 }
 ```
 
-Order placement executes under a PostgreSQL serializable transaction. The transaction:
+| Result | Client action |
+| --- | --- |
+| 201 with `idempotentReplay: true` | Continue with the returned order. The API checks ownership and request fingerprint before replaying an order, including a legacy request. |
+| 409 with `QUOTE_CHANGED` | Obtain a fresh quote. Present the change and get approval before generating a new key. |
+| 409 with `INSUFFICIENT_STOCK` | Review availability and quantity. |
+| Other 409 | Check for a reused key with different inputs or another business conflict. |
+| Network uncertainty or retryable contention (503) | Retry the same payload, quote version and idempotency key. |
+
+Order placement executes in a PostgreSQL serializable transaction. After checking for a replay in the same snapshot, it
 
 1. reloads the active cart
 2. validates products and variants
 3. recalculates prices and totals
 4. validates shipping and discount rules
-5. atomically reserves each exact SKU
+5. checks the quote version and atomically reserves each SKU in stable variant order
 6. creates immutable order-item snapshots
 7. snapshots shipping/billing addresses
 8. creates the pending shipment record
@@ -81,7 +93,7 @@ Order placement executes under a PostgreSQL serializable transaction. The transa
 
 If any SKU cannot be reserved, the entire transaction rolls back.
 
-The order remains `PENDING` until Phase 6 payment processing confirms or rejects payment. Reserved stock has an expiry timestamp controlled by `CHECKOUT_RESERVATION_TTL` (default `30m`).
+A card order is `PENDING` until settlement or cancellation. A failed attempt can be retried while its reservation is active. COD immediately confirms the order and commits stock with payment pending. Reserved stock has an expiry timestamp controlled by `CHECKOUT_RESERVATION_TTL` (default `30m`).
 
 ## 4. Authenticated order history
 
@@ -104,15 +116,19 @@ A customer can only read orders linked to their own user id.
 }
 ```
 
-This works for guest or account orders when both the order number and order email match. Public endpoint rate limiting is scheduled for the security phase.
+Only guest orders are eligible. Both the order number and email must match. The route is rate limited and disabled in the public portfolio profile.
 
 ## 6. Release expired pending reservations
 
 ADMIN only:
 
+`GET /orders/maintenance/reservations` (admin only)
+
+Returns `openReservations` (pending orders with outstanding holds, including overdue ones) and `oldestOverdueMs` (zero when no release is overdue). This read-only check does not trigger cleanup.
+
 `POST /orders/maintenance/release-expired`
 
-This safely cancels expired unpaid pending orders and returns their reserved SKU quantities to availability. It is intentionally explicit in Phase 5. A scheduled/background worker can call the same service automatically in a later phase.
+This safely cancels expired unpaid pending orders and returns their reserved SKU quantities to availability. The portfolio profile calls the same service from its maintenance task. An insufficient-stock response can trigger one bounded sweep of up to 20 expired orders for that variant. A successful payment processed after expiry goes to review without a sale.
 
 ## Development shipping seed
 
@@ -125,8 +141,8 @@ Prices and free-shipping threshold come from `.env`.
 
 ## Security/integrity guarantees added in this phase
 
-- client totals are ignored
-- client inventory claims are ignored
+- client totals are rejected
+- client inventory claims are rejected
 - serializable order transaction
 - conditional database-side SKU reservation
 - idempotency-key protection against duplicate order creation

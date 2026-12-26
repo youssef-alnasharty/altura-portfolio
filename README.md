@@ -12,22 +12,34 @@ A Next.js and TypeScript storefront with a product gallery, stock checks, persis
 2. Add it to your cart, change the quantity and check the subtotal. Refresh the page to see the saved cart.
 3. Choose **Customer demo** for a temporary account or **Admin demo** for a read-only look at store operations.
 
+## What happens when 100 shoppers want the last 10 units?
+
+In six isolated PostgreSQL rounds, each batch of 100 concurrent checkout requests produced ten orders and 90 out-of-stock responses. No units were oversold. Three rounds tested card reservations and three tested cash on delivery. These are local regression tests with synthetic data.
+
+[Results and reproduction](docs/CV_EVIDENCE.md) · [Checkout transaction](backend/src/modules/checkout/checkout.service.ts) · [PostgreSQL tests](scripts/verify-checkout-integrity.cjs) · [Actions](https://github.com/youssef-alnasharty/altura-portfolio/actions/workflows/checkout.yml)
+
+For a quick demo, pick an available size, change the quantity, refresh, then open checkout. Review the total, select **Simulate payment** and match the confirmation number in **Account → Orders**. The public portfolio uses a temporary customer and a read-only admin. No card or personal data is needed.
+
 ## How it works
 
 React components in [components](components/) handle product options, gallery controls and the cart. The [NestJS service](backend/) uses Prisma and PostgreSQL for commerce data. The project uses Balmoral Running as a design reference.
 
 ## Development
 
-Use Node.js and npm. Run `npm ci` followed by `npm run lint` to check TypeScript. For the local commerce stack, review [the Compose configuration](compose.yaml) and [environment example](.env.example). Configure only synthetic accounts and private development credentials. 
+Use Node.js 24 and npm. Run `npm ci` followed by `npm run lint` to check TypeScript. For the local commerce stack, review [the Compose configuration](compose.yaml) and [environment example](.env.example). Configure only synthetic accounts and private development credentials.
 
 The Windows launchers are grouped by function here for convenience. Run setup with `SETUP_ALTURA.ps1`, start with `START_ALTURA.ps1` and stop with `STOP_ALTURA.ps1`.
 
 <details>
 <summary>Local testing, storefront features and deployment notes</summary>
 
-## Full local QA
+## Checkout regression checks
 
-With the local stack and synthetic test credentials configured, run sequentially:
+The [verification guide](docs/CV_EVIDENCE.md) covers disposable databases, builds and the production-profile browser test. The [API guide](backend/docs/CHECKOUT_ORDERS_API.md) describes quote versions and retries. For Compose, Node 24 runs both builds. Keep PostgreSQL 16 for existing default volumes. CI selects PostgreSQL 17 with `ALTURA_POSTGRES_MAJOR=17` in a fresh Compose project. Never switch database majors on an existing data directory.
+
+## Additional local QA
+
+These historical UI suites require the local commerce profile, synthetic accounts and, for visual diffs, private image references. They are separate from the checkout CI checks. Some selectors and fixtures need updating.
 
 ```bash
 npm run check:local
@@ -54,7 +66,7 @@ The Playwright commands use Chromium and the local production frontend build on 
 
 ## Design and responsive behavior
 
-Customer order details (`/account/orders/[orderNumber]`) and order confirmations (`/order-confirmation/[orderNumber]`) share the account Profile typography, cards, and navigation. Open a saved order from Account → Orders, then choose **View order confirmation**; checkout also opens confirmation automatically. Guest confirmations require the checkout email and expose only the public order summary. **Track this order** carries the order number and supplied email into the lookup form. Shipments with a valid carrier URL open that URL; local shipments without one expand their recorded status and shipment dates.
+Customer order details (`/account/orders/[orderNumber]`) and order confirmations (`/order-confirmation/[orderNumber]`) share the account Profile typography, cards, and navigation. Open a saved order from Account → Orders, then choose **View order confirmation**; checkout also opens confirmation automatically. Guest confirmations require the checkout email and expose only the public guest order summary. Account orders require their owner. **Track this order** carries the order number and supplied email into the lookup form. Shipments with a valid carrier URL open that URL; local shipments without one expand their recorded status and shipment dates.
 
 The unified token layer in `app/globals.css` defines the ALTURA palette, EB Garamond editorial type, Inter functional type, disciplined layout rhythm, responsive header heights, quiet hairline borders, square controls, and restrained UI motion. Home and collection headers overlay hero media before resolving to a solid off-white state on scroll. Layouts are explicitly tested at 390, 768, 1024, and 1440px.
 
@@ -94,7 +106,7 @@ See [the test suite](tests/) for end-to-end scenarios and verification steps.
 
 ### One-click demo accounts
 
-The login page offers **Customer demo** and **Admin demo** when the local API enables `DEMO_LOGIN_ENABLED=true`. These use the existing shared demo accounts through ordinary authentication and HttpOnly refresh cookies; passwords remain server-side. Customer entry opens the account area; Admin entry opens Studio or a requested admin route. Changes are shared with other demo visitors.
+Outside the public portfolio profile, the login page offers **Customer demo** and **Admin demo** when the local API enables `DEMO_LOGIN_ENABLED=true`. These use the existing shared demo accounts through ordinary authentication and HttpOnly refresh cookies; passwords remain server-side. Customer entry opens the account area; Admin entry opens Studio or a requested admin route. Changes are shared with other demo visitors.
 
 Local mode restricts this feature to the explicit `altura_friend` database on port 5434 and non-production backend mode. Hosted mode (`DEMO_LOGIN_MODE=hosted`) supports production builds on a dedicated database named `altura_demo`. Both modes require explicit activation, mock payment configuration and the two configured demo identities. It is disabled by default. See `backend/docs/HOSTED_DEMO.md` for deployment settings. Availability exposes roles only. Existing normal sign-in and registration remain available.
 

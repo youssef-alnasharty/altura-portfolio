@@ -1,3 +1,4 @@
+import { retryTransaction } from '../../common/prisma/retry-transaction';
 import {
   BadGatewayException,
   BadRequestException,
@@ -488,10 +489,10 @@ export class PaymentsService {
     try {
       switch (event.status) {
         case PaymentStatus.PAID:
-          await this.applyPaidEvent(payment.id, webhook.id, event);
+          await retryTransaction(() => this.applyPaidEvent(payment.id, webhook.id, event));
           break;
         case PaymentStatus.CANCELLED:
-          await this.applyCancelledEvent(payment.id, webhook.id, event);
+          await retryTransaction(() => this.applyCancelledEvent(payment.id, webhook.id, event));
           break;
         case PaymentStatus.REFUNDED:
         case PaymentStatus.PARTIALLY_REFUNDED:
@@ -549,8 +550,21 @@ export class PaymentsService {
         if (!payment) throw new NotFoundException('Payment not found');
 
         const now = event.occurredAt ?? new Date();
-        const validationError = this.providerAmountMismatch(payment, event);
+        // The expiry decision is made at processing time, even if maintenance
+        // has not claimed this order yet. A late capture requires review.
+        const observedAt = new Date();
+        const expired = payment.order.status === OrderStatus.PENDING &&
+          !payment.order.inventoryCommittedAt && !payment.order.inventoryReleasedAt &&
+          payment.order.reservationExpiresAt && payment.order.reservationExpiresAt <= observedAt;
+        const validationError = expired ? 'Payment received after reservation expiry'
+          : this.providerAmountMismatch(payment, event);
         if (validationError) {
+          const release = payment.order.status === OrderStatus.PENDING &&
+            !payment.order.inventoryCommittedAt && !payment.order.inventoryReleasedAt;
+          if (release) {
+            await this.releaseReservedInventory(tx, payment.orderId, payment.order.items, validationError);
+            await tx.discountUsage.deleteMany({ where: { orderId: payment.orderId } });
+          }
           await tx.payment.update({
             where: { id: payment.id },
             data: this.paidPaymentData(event, now),
@@ -560,6 +574,7 @@ export class PaymentsService {
             data: {
               status: OrderStatus.PAYMENT_REVIEW,
               reservationExpiresAt: null,
+              ...(release ? { inventoryReleasedAt: observedAt } : {}),
               internalNote: this.appendNote(payment.order.internalNote, validationError),
             },
           });

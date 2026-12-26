@@ -24,6 +24,14 @@ export class OrdersController {
     return this.orders.lookupGuest(dto);
   }
 
+  @Get('maintenance/reservations')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
+  reservationHealth() {
+    return this.orders.reservationHealth();
+  }
+
   @Post('maintenance/release-expired')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, RolesGuard)

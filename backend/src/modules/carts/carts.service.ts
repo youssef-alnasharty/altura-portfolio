@@ -1,3 +1,4 @@
+import { OrdersService, UnavailableStock } from '../orders/orders.service';
 import {
   ConflictException,
   Injectable,
@@ -40,79 +41,76 @@ type CartVariant = CartRecord['items'][number]['variant'];
 
 @Injectable()
 export class CartsService {
-  constructor(private readonly prisma: PrismaService, private readonly config: ConfigService) {}
+  constructor(private readonly prisma: PrismaService, private readonly config: ConfigService, private readonly orders: OrdersService) {}
 
   async get(owner: CommerceOwner) {
     const cart = await this.getOrCreateCart(owner);
     return this.response(cart);
   }
 
-  async addItem(owner: CommerceOwner, dto: AddCartItemDto) {
-    const cart = await this.getOrCreateCart(owner);
-    const sellable = await this.getSellableVariant(dto.variantId);
-    const existing = cart.items.find((item) => item.variantId === dto.variantId);
-    const nextQuantity = (existing?.quantity ?? 0) + dto.quantity;
-
-    if (!existing && cart.items.length >= MAX_CART_LINES) {
-      throw new ConflictException(`A cart cannot exceed ${MAX_CART_LINES} unique items`);
-    }
-    if (sellable.variant.currency !== cart.currency) {
-      throw new ConflictException('This variant uses a different cart currency');
-    }
-    this.assertCartQuantity(nextQuantity, sellable.availableQuantity);
-
-    await this.prisma.cartItem.upsert({
-      where: {
-        cartId_variantId: {
-          cartId: cart.id,
-          variantId: dto.variantId,
+  private async mutate(
+    owner: CommerceOwner,
+    change: (tx: Prisma.TransactionClient, cart: CartRecord) => Promise<void>,
+  ) {
+    const { id } = await this.getOrCreateCart(owner);
+    return this.orders.withStockRecovery(() => this.prisma.$transaction(async (tx) => {
+      // Serialize all edits to this cart. The update also conflicts with conversion
+      // by checkout, so an edit cannot silently land on an already converted cart.
+      const claimed = await tx.cart.updateMany({
+        where: {
+          id, status: CartStatus.ACTIVE,
+          ...(owner.userId ? { userId: owner.userId } : { sessionId: owner.sessionId }),
         },
-      },
-      create: {
-        cartId: cart.id,
-        variantId: dto.variantId,
-        quantity: dto.quantity,
-      },
-      update: {
-        quantity: nextQuantity,
-      },
-    });
+        data: { updatedAt: new Date() },
+      });
+      if (!claimed.count) throw new ConflictException('Cart changed. Refresh before editing.');
+      const cart = await tx.cart.findUniqueOrThrow({ where: { id }, include: cartInclude });
+      await change(tx, cart);
+      return this.response(await tx.cart.findUniqueOrThrow({ where: { id }, include: cartInclude }));
+    }));
+  }
 
-    return this.reload(cart.id);
+  async addItem(owner: CommerceOwner, dto: AddCartItemDto) {
+    return this.mutate(owner, async (tx, cart) => {
+      const { variant, availableQuantity } = await this.getSellableVariant(tx, dto.variantId);
+      const existing = cart.items.find(item => item.variantId === dto.variantId);
+      if (!existing && cart.items.length >= MAX_CART_LINES) {
+        throw new ConflictException(`A cart cannot exceed ${MAX_CART_LINES} unique items`);
+      }
+      if (variant.currency !== cart.currency) {
+        throw new ConflictException('This variant uses a different cart currency');
+      }
+      this.assertCartQuantity(dto.variantId, (existing?.quantity ?? 0) + dto.quantity, availableQuantity);
+      const line = { cartId: cart.id, variantId: dto.variantId };
+      await tx.cartItem.upsert({
+        where: { cartId_variantId: line },
+        create: { ...line, quantity: dto.quantity },
+        update: { quantity: { increment: dto.quantity } },
+      });
+    });
   }
 
   async updateItem(owner: CommerceOwner, itemId: string, dto: UpdateCartItemDto) {
-    const cart = await this.getOrCreateCart(owner);
-    const item = await this.prisma.cartItem.findFirst({
-      where: { id: itemId, cartId: cart.id },
-      select: { id: true, variantId: true },
+    return this.mutate(owner, async (tx, cart) => {
+      const item = cart.items.find(i => i.id === itemId);
+      if (!item) throw new NotFoundException('Cart item not found');
+      const sellable = await this.getSellableVariant(tx, item.variantId);
+      this.assertCartQuantity(item.variantId, dto.quantity, sellable.availableQuantity);
+      await tx.cartItem.update({ where: { id: item.id }, data: { quantity: dto.quantity } });
     });
-    if (!item) throw new NotFoundException('Cart item not found');
-
-    const sellable = await this.getSellableVariant(item.variantId);
-    this.assertCartQuantity(dto.quantity, sellable.availableQuantity);
-
-    await this.prisma.cartItem.update({
-      where: { id: item.id },
-      data: { quantity: dto.quantity },
-    });
-
-    return this.reload(cart.id);
   }
 
   async removeItem(owner: CommerceOwner, itemId: string) {
-    const cart = await this.getOrCreateCart(owner);
-    const deleted = await this.prisma.cartItem.deleteMany({
-      where: { id: itemId, cartId: cart.id },
+    return this.mutate(owner, async (tx, cart) => {
+      const deleted = await tx.cartItem.deleteMany({ where: { id: itemId, cartId: cart.id } });
+      if (deleted.count !== 1) throw new NotFoundException('Cart item not found');
     });
-    if (deleted.count !== 1) throw new NotFoundException('Cart item not found');
-    return this.reload(cart.id);
   }
 
   async clear(owner: CommerceOwner) {
-    const cart = await this.getOrCreateCart(owner);
-    await this.prisma.cartItem.deleteMany({ where: { cartId: cart.id } });
-    return this.reload(cart.id);
+    return this.mutate(owner, async (tx, cart) => {
+      await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
+    });
   }
 
   async validate(owner: CommerceOwner) {
@@ -225,8 +223,8 @@ export class CartsService {
     });
   }
 
-  private async getSellableVariant(variantId: string) {
-    const variant = await this.prisma.productVariant.findUnique({
+  private async getSellableVariant(tx: Prisma.TransactionClient, variantId: string) {
+    const variant = await tx.productVariant.findUnique({
       where: { id: variantId },
       include: {
         inventory: true,
@@ -245,26 +243,17 @@ export class CartsService {
     return { variant, availableQuantity };
   }
 
-  private assertCartQuantity(requestedQuantity: number, availableQuantity: number): void {
+  private assertCartQuantity(variantId: string, requestedQuantity: number, availableQuantity: number): void {
     const maximum = portfolioDemo(this.config) ? 3 : MAX_LINE_QUANTITY;
     if (requestedQuantity > maximum) {
       throw new ConflictException(`A cart line cannot exceed ${maximum} units`);
     }
     if (availableQuantity <= 0) {
-      throw new ConflictException('This variant is out of stock');
+      throw new UnavailableStock(variantId, 'This variant is out of stock');
     }
     if (requestedQuantity > availableQuantity) {
-      throw new ConflictException(`Only ${availableQuantity} unit(s) are currently available`);
+      throw new UnavailableStock(variantId, `Only ${availableQuantity} unit(s) are currently available`);
     }
-  }
-
-  private async reload(cartId: string) {
-    const cart = await this.prisma.cart.findUnique({
-      where: { id: cartId },
-      include: cartInclude,
-    });
-    if (!cart) throw new NotFoundException('Cart not found');
-    return this.response(cart);
   }
 
   private response(cart: CartRecord) {

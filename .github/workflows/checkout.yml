@@ -1,0 +1,81 @@
+name: Checkout integrity
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      ALTURA_QA_PG_BIN: ${{ github.workspace }}/.github/qa/node_modules/@embedded-postgres/linux-x64/native/bin
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            backend/package-lock.json
+            .github/qa/package-lock.json
+      - name: Install locked dependencies
+        run: |
+          npm ci
+          npm --prefix backend ci
+          npm --prefix backend run prisma:generate
+      - name: Install the locked PostgreSQL 17 test binaries
+        run: |
+          npm --prefix .github/qa ci
+          "$ALTURA_QA_PG_BIN/postgres" --version
+      - name: Check source, catalog, types and units
+        run: |
+          npm run qa:source
+          npm run check:local
+          npm --prefix backend run typecheck
+          npm --prefix backend test -- --runInBand
+          npm --prefix backend run build
+          npm run lint
+      - name: Build storefront in portfolio mode
+        env:
+          NEXT_PUBLIC_PORTFOLIO_DEMO: "true"
+          NEXT_PUBLIC_API_URL: /api/v1
+          NEXT_PUBLIC_SITE_URL: https://altura-portfolio.example
+        run: npm run build
+      - name: Run isolated HTTP and PostgreSQL regression suite
+        run: npm run qa:checkout
+      - name: Verify browser checkout, ownership and restart
+        run: |
+          npx --no-install playwright install --with-deps chromium
+          npm run qa:portfolio
+  containers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      COMPOSE_PROJECT_NAME: altura-ci
+      ALTURA_POSTGRES_MAJOR: "17"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and start a disposable stack
+        run: |
+          docker compose up --build -d --wait --wait-timeout 180
+          curl --retry 15 --retry-connrefused --retry-delay 2 -fsS http://localhost:3000/collections/shopall -o /dev/null
+          docker compose exec -T database psql -U altura -d altura_demo -Atc 'SELECT count(*) FROM "Product"' | grep -x 20
+      - name: Check persistence after restart
+        run: |
+          docker compose restart backend
+          docker compose up -d --wait --wait-timeout 180
+          docker compose exec -T database psql -U altura -d altura_demo -Atc 'SELECT count(*) FROM "Product"' | grep -x 20
+      - if: always()
+        run: docker compose down -v

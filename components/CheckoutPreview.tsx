@@ -12,7 +12,7 @@ import { useCart } from "./CartProvider";
 import { ProductVisual } from "./ProductVisual";
 import { BagIcon } from "./BagIcon";
 import { INFO_LINKS, InfoModal, type InfoKey } from "./InfoModal";
-import { commerceFetch } from "@/lib/commerce-api";
+import { commerceFetch, CommerceApiError } from "@/lib/commerce-api";
 import { useCustomerAuth } from "./account/CustomerAuthProvider";
 import { store } from "@/data/store";
 import { REGIONS, storedCountryCode } from "./regions";
@@ -138,6 +138,7 @@ type ShippingMethod = {
   estimatedMaxDays: number | null;
 };
 type Quote = {
+  quoteVersion: string;
   currency: string;
   itemCount: number;
   items: Array<{
@@ -224,7 +225,13 @@ export function CheckoutPreview() {
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [infoModal, setInfoModal] = useState<InfoKey | null>(null);
   const [signingOut, setSigningOut] = useState(false);
-  const checkoutKeys = useRef<{ order: string; payment: string } | null>(null);
+  const [quoteRevision, refreshQuote] = useState(0);
+  const checkoutKeys = useRef<{
+    input: string;
+    accepted: Quote;
+    order: string;
+    payment: string;
+  } | null>(null);
 
   function newIdempotencyKey(prefix: string) {
     return `${prefix}-${crypto.randomUUID()}`;
@@ -369,7 +376,7 @@ export function CheckoutPreview() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [canQuote, quoteKey, quoteBody, request, discountApplied]);
+  }, [canQuote, quoteKey, quoteBody, request, discountApplied, quoteRevision]);
 
   useEffect(() => {
     setCartCount(lines.reduce((s, l) => s + l.quantity, 0));
@@ -447,15 +454,14 @@ export function CheckoutPreview() {
     setBusy(true);
     setError("");
     try {
-      const keys = checkoutKeys.current ?? {
-        order: newIdempotencyKey("altura-order"),
-        payment: newIdempotencyKey("altura-payment"),
-      };
-      checkoutKeys.current = keys;
+      // A lost response may mean that the cart has already been converted.
+      // Retry the original payload and keys instead of quoting an empty cart.
+      const input = JSON.stringify([quoteKey, paymentMethod]);
+      const retry = checkoutKeys.current?.input === input ? checkoutKeys.current : null;
       const shipId = shippingMethodId || shippingMethods[0]?.id;
       if (!shipId) throw new UserActionError("shipping-required");
       const submittedKey = quoteKey;
-      const q = await request<Quote>("/checkout/quote", {
+      const q = retry?.accepted ?? await request<Quote>("/checkout/quote", {
         method: "POST",
         body: quoteBody,
       });
@@ -475,6 +481,13 @@ export function CheckoutPreview() {
         setError("Your quote changed. Review the updated total and pay again.");
         return;
       }
+      const keys = retry ?? {
+        input,
+        accepted: q,
+        order: newIdempotencyKey("altura-order"),
+        payment: newIdempotencyKey("altura-payment"),
+      };
+      checkoutKeys.current = keys;
       const ord = await request<{
         order: {
           orderNumber: string;
@@ -497,6 +510,7 @@ export function CheckoutPreview() {
             countryCode: country,
           },
           shippingMethodId: shipId,
+          quoteVersion: q.quoteVersion,
           discountCode: discountApplied
             ? discount.trim().toUpperCase()
             : undefined,
@@ -547,6 +561,18 @@ export function CheckoutPreview() {
         `/order-confirmation/${encodeURIComponent(ord.order.orderNumber)}?email=${encodeURIComponent(ord.order.email)}`,
       );
     } catch (caught) {
+      if (caught instanceof CommerceApiError && caught.status === 409) {
+        const details = caught.details as { code?: string } | undefined;
+        if (details?.code === "QUOTE_CHANGED" || details?.code === "INSUFFICIENT_STOCK") {
+          checkoutKeys.current = null;
+          setQuoted(null);
+          refreshQuote(n => n + 1);
+          setError(details.code === "QUOTE_CHANGED"
+            ? "Your quote changed or expired. Review the updated total and submit again."
+            : "The requested quantity is no longer available. Please check your bag.");
+          return;
+        }
+      }
       setError(getUserErrorMessage(caught, "checkout"));
     } finally {
       setBusy(false);

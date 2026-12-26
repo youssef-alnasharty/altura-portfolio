@@ -1,3 +1,4 @@
+import { OrdersService } from '../orders/orders.service';
 import { ConflictException } from '@nestjs/common';
 import { CartStatus, ProductStatus } from '@prisma/client';
 import { CartsService } from './carts.service';
@@ -30,7 +31,7 @@ describe('CartsService market currency', () => {
     },
     productVariant: { findUnique: jest.fn() },
   } as any;
-  const service = new CartsService(prisma, config);
+  const service = new CartsService(prisma, config, new OrdersService(prisma));
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -71,6 +72,9 @@ describe('CartsService market currency', () => {
       sessionId: null,
       items: [{ id: 'old-line', variantId: 'old-variant', quantity: 1 }],
     }));
+    prisma.$transaction = (run: (tx: unknown) => unknown) => run(prisma);
+    prisma.cart.updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    prisma.cart.findUniqueOrThrow = prisma.cart.findFirst;
     prisma.productVariant.findUnique.mockResolvedValue({
       id: 'egp-variant',
       active: true,

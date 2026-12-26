@@ -50,7 +50,7 @@ async function main() {
   try {
     stage = 'isolated PostgreSQL';
     native('initdb', ['-D', data, '-U', 'altura', '--encoding=UTF8', '--locale=C', '--auth=scram-sha-256', '--pwfile=' + pw]);
-    native('pg_ctl', ['start', '-D', data, '-l', path.join(temp, 'pg.log'), '-o', '-h 127.0.0.1 -p 5447', '-w']); started = true;
+    native('pg_ctl', ['start', '-D', data, '-l', path.join(temp, 'pg.log'), '-o', "-h 127.0.0.1 -p 5447 -c unix_socket_directories=''", '-w']); started = true;
     admin = new PrismaClient({ datasources: { db: { url: env.DATABASE_URL.replace('/altura_demo','/postgres') } } });
     await admin.$executeRawUnsafe('CREATE DATABASE altura_demo');
     stage = 'fresh migrations and synthetic seed';
@@ -89,7 +89,9 @@ async function main() {
     const payload = { shippingAddress: { recipientName: 'Private visitor name', line1: 'Private street', city: 'Private city', countryCode: 'EG' }, shippingMethodId: methods.methods[0].id, paymentMethod: 'CARD' };
     assert.equal((await a.request('/checkout/quote','POST',payload)).status, 400); // Quote DTO rejects extra paymentMethod.
     const { paymentMethod, ...quotePayload } = payload;
-    assert.equal((await a.request('/checkout/quote','POST',quotePayload)).status, 201);
+    const quote = await a.request('/checkout/quote','POST',quotePayload);
+    assert.equal(quote.status, 201);
+    payload.quoteVersion = quote.json.quoteVersion;
     const placed = await a.request('/checkout/place-order','POST',payload,{ 'Idempotency-Key': 'portfolio-order-' + random() }); assert.equal(placed.status, 201);
     const order = placed.json.order;
     const pay = await a.request('/payments/initialize','POST',{ orderNumber: order.orderNumber, email: order.email },{ 'Idempotency-Key': 'portfolio-pay-' + random() }); assert.equal(pay.status, 201);
@@ -123,8 +125,12 @@ async function main() {
       await expect(page.getByRole('dialog',{name:'Search products'}).getByRole('link',{name:/Meridian T-Shirt/})).toBeVisible();
       await page.keyboard.press('Escape');
       await page.goto('http://127.0.0.1:3307/account/login');
+      // /account/login is the starting URL. Navigating away during sign-in
+      // can trigger a second auto-login at checkout and exhaust the shared quota.
+      const buyerSession=page.waitForResponse(r=>r.url().endsWith('/auth/demo-login'));
       await page.getByRole('button',{name:'Customer demo',exact:true}).click();
-      await page.waitForURL(/\/account(\/|$)/);
+      assert.equal((await buyerSession).status(),200);
+      await page.waitForURL(url=>url.pathname==='/account');
       await page.goto('http://127.0.0.1:3307/products/trail-cap');
       await expect(page.getByRole('button',{name:'Add to cart',exact:true}).first()).toBeEnabled({timeout:20000});
       await page.getByRole('button',{name:'Add to cart',exact:true}).first().click();
@@ -132,8 +138,32 @@ async function main() {
       await page.getByRole('link',{name:'Checkout',exact:true}).click();
       await expect(page.getByPlaceholder('Card number')).toHaveAttribute('readonly','');
       const submit=page.getByRole('button',{name:'Simulate payment',exact:true});
-      await expect(submit).toBeEnabled({timeout:20000}); await submit.click();
+      await expect(submit).toBeEnabled({timeout:20000});
+      stage='browser quote changed between approval and placement';
+      const oldTotal=await page.locator('.bchk-total').innerText();
+      const priorOrders=await db.order.count();
+      const submitted=[];
+      page.on('request', req => {
+        if(req.url().endsWith('/checkout/place-order')) submitted.push(req.headers()['idempotency-key']);
+      });
+      await page.route('**/checkout/place-order',async route=>{
+        await db.productVariant.updateMany({
+          where:{product:{slug:'trail-cap'}},data:{price:{increment:5}}
+        });
+        await route.continue();
+      },{times:1});
+      const changed=page.waitForResponse(r=>r.url().endsWith('/checkout/place-order'));
+      await submit.click();
+      assert.equal((await changed).status(),409);
+      await expect(page.getByText(/Your quote changed or expired/)).toBeVisible();
+      await expect(submit).toBeEnabled();
+      assert.notEqual(await page.locator('.bchk-total').innerText(),oldTotal);
+      assert.equal(await db.order.count(),priorOrders);
+      stage='browser checkout after renewed consent';
+      await submit.click();
       await page.waitForURL(/order-confirmation/, {timeout:30000});
+      assert.equal(submitted.length,2);
+      assert.ok(submitted[0] && submitted[1] && submitted[0]!==submitted[1]);
       await expect(page.getByText('Thank you for your order.',{exact:true})).toBeVisible();
       await page.goto('http://127.0.0.1:3307/account/orders');
       await expect(page.getByText(/ALT-\d{6}-/).first()).toBeVisible();
@@ -153,9 +183,12 @@ async function main() {
         }
       }
       assert.deepEqual(errors,[]);
+      stage='admin demo login and navigation';
       const adminContext=await browser.newContext(); const adminPage=await adminContext.newPage();
       await adminPage.goto('http://127.0.0.1:3307/account/login?next=%2Fadmin');
+      const adminSession=adminPage.waitForResponse(r=>r.url().endsWith('/auth/demo-login'));
       await adminPage.getByRole('button',{name:'Admin demo',exact:true}).click();
+      assert.equal((await adminSession).status(),200);
       await adminPage.waitForURL(/\/admin$/); await expect(adminPage.getByRole('note')).toContainText('Read-only portfolio');
       for(const route of ['/admin/products','/admin/inventory','/admin/orders','/admin/customers']) {
         await adminPage.locator('nav a[href="'+route+'"]').click(); await adminPage.waitForURL('**'+route); await expect(adminPage.locator('.admin-main')).toBeVisible();
