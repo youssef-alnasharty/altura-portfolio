@@ -48,21 +48,51 @@ async function test(browser, variantId, run, fixture = false) {
     assert.equal(payment.provider, 'PAYMOB');
     assert.match(checkout.publicKey, /^egy_pk_test_/i);
     assert.equal(checkout.mode, 'paymob_intention');
+    assert.ok(checkout.clientSecret?.includes('test'));
+    const observer = require('./paymob-challenge.cjs').checkoutObserver(page.context(), {
+      environment: process.env.RAILWAY_ENVIRONMENT_NAME,
+      emulator: process.env.QA_EMULATOR,
+      returnOrigin: process.env.QA_RETURN_ORIGIN,
+      publicKey: checkout.publicKey,
+      provider: payment.provider,
+      currency: payment.currency,
+      amount: payment.amount,
+    });
+    state.authentication = observer.evidence;
     await require('./paymob-checkout.cjs').paymobCheckout(page, stage);
-    stage('waiting-for-webhook');
-    for (let i = 0; i < 45; i++) {
-      const list = await req.get(api + 'orders', {headers});
-      assert.equal(list.status(), 200);
-      const { orders } = await list.json();
-      assert.equal(orders.length, 1);
-      const order = orders[0];
-      assert.equal(order.totals.grandTotal, 94);
-      if (order.status === 'CONFIRMED' && order.paymentStatus === 'PAID') {
-        stage('paymob-confirmed');
-        return;
+    stage('paymob-awaiting-confirmation');
+    const deadline = Date.now() + 76000;
+    let confirmedAt;
+    let nextRead = 0;
+    while (Date.now() < deadline) {
+      await observer.poll();
+      if (!confirmedAt && Date.now() >= nextRead) {
+        const list = await req.get(api + 'orders', {headers, timeout: 6000});
+        assert.equal(list.status(), 200);
+        const { orders } = await list.json();
+        assert.equal(orders.length, 1);
+        const order = orders[0];
+        assert.equal(order.id, payment.orderId);
+        assert.equal(order.currency, payment.currency);
+        assert.equal(order.totals.grandTotal, payment.amount);
+        if (order.status === 'CONFIRMED' && order.paymentStatus === 'PAID') {
+          assert.ok(order.inventoryCommittedAt && !order.inventoryReleasedAt);
+          assert.equal(order.payments.length, 1);
+          assert.equal(order.payments[0].id, payment.id);
+          confirmedAt = Date.now();
+        }
+        nextRead = Date.now() + 3000;
       }
-      await delay(1500);
+      if (confirmedAt && (observer.evidence.returned || Date.now() - confirmedAt >= 8000)) break;
+      await delay(400);
     }
+    if (confirmedAt) {
+      stage('paymob-confirmed');
+      return;
+    }
+    const { returned, submitted, emulator, gateway } = observer.evidence;
+    stage(returned ? 'returned-without-confirmation' : submitted ? 'emulator-submitted-no-return'
+      : emulator ? 'unsupported-emulator-form' : gateway ? 'gateway-no-emulator' : 'no-gateway-or-return');
     throw Error('Paymob order not confirmed');
   }
   assert.equal(payment.provider, 'STRIPE');

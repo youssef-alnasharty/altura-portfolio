@@ -151,9 +151,9 @@ module.exports = async function verifyProviders({
             is_voided: false,
             order: { id: Number(p.providerOrderId) },
             owner: 1,
-            pending: false,
+            pending: kind === 'pending',
             source_data: { pan: '1234', sub_type: 'Visa', type: 'card' },
-            success: kind !== 'failed',
+            success: kind !== 'failed' && kind !== 'pending',
           };
           const raw = [
             minor,
@@ -171,7 +171,7 @@ module.exports = async function verifyProviders({
             false,
             obj.order.id,
             1,
-            false,
+            obj.pending,
             '1234',
             'Visa',
             'card',
@@ -231,6 +231,24 @@ module.exports = async function verifyProviders({
       assert.equal(paid.payment.status, 'PAID');
       assert.ok(!paid.checkout.clientSecret);
       console.log('PASS', mode, 'signed-in order, ownership, simultaneous inquiry and callback, paid replay');
+      if (!stripe) {
+        const challenge = await scenario();
+        const paymentId = challenge.p.id;
+        const orderId = challenge.order.id;
+        const pending = await challenge.notify('pending');
+        assert.equal(pending.code, 201);
+        assert.equal((await challenge.notify('pending')).body.duplicate, true);
+        assert.equal((await db.payment.findUniqueOrThrow({ where: { id: paymentId } })).status, 'REQUIRES_ACTION');
+        assert.equal((await db.order.findUniqueOrThrow({ where: { id: orderId } })).status, 'PENDING');
+        assert.deepEqual(await stock(challenge.id), [1, 1]);
+        assert.equal(await db.inventoryMovement.count({ where: { referenceId: orderId } }), 0);
+        assert.equal((await challenge.notify()).code, 201);
+        assert.equal((await challenge.notify('pending')).body.duplicate, true);
+        assert.equal(await db.paymentWebhookEvent.count({ where: { paymentId } }), 2);
+        assert.equal((await db.payment.findUniqueOrThrow({ where: { id: paymentId } })).status, 'PAID');
+        await challenge.verify();
+        console.log('PASS paymob signed pending replay, final success and stale pending delivery');
+      }
       const race = await scenario();
       const route = 'payments/maintenance/' + race.p.id + '/reconcile';
       assert.equal((await send(route, {})).code, 401);

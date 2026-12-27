@@ -109,4 +109,4 @@ async function submitCard(page, stage, valid) {
   throw Error('No supported sandbox form');
 }
 
-module.exports = { isCheckout, paymobCheckout, submitCard };
+module.exports = { isCheckout, paymobCheckout };

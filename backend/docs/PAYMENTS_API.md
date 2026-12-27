@@ -226,7 +226,7 @@ Keep the public portfolio on mock. Use a separate database, separate HTTPS host 
 
 - Stripe requires test publishable and secret keys and the signing secret of the dedicated endpoint. Register only the four events above. Configure [PaymentIntent retrieval](https://docs.stripe.com/api/payment_intents/retrieve) access for missing callbacks. [Webhook delivery](https://docs.stripe.com/webhooks) uses the exact raw body.
 - Paymob requires Egyptian test keys and test integration IDs. Supply a private `PAYMOB_API_KEY` for [order inquiry](https://developers.paymob.com/paymob-docs/developers/transaction-inquiry-apis/transaction-inquiry/by-order-id-or-reference). The server authenticates separately for inquiry. Verify the order identifier and integration against the account. The [transaction callback](https://developers.paymob.com/paymob-docs/developers/webhook-callbacks-and-hmac/transaction-callbacks) uses the signed transaction and order identifiers. A merchant reference alone never authenticates a callback.
-- Set the redirect to `/payment-return`. It discards query parameters and redirects to order history. Only server events can confirm an order. Redact queries at the hosting layer too. Avoid saving real customer data.
+- Set the redirect to `/payment-return`. The Next.js route discards query parameters and redirects to order history. The isolated Paymob listener serves a neutral page without accessing any order. Only server events can confirm an order. Redact queries at the hosting layer too. Avoid saving real customer data.
 
 ## Operator procedure
 
@@ -253,3 +253,19 @@ Run npm run qa:checkout with 4100, 4611 and 4612 free. Signed Stripe fixtures go
 The isolated Railway sandbox can run deploy/Dockerfile.elements as a private one-shot service with no domain or automatic restarts. This is an external test that creates a synthetic customer, order and Stripe test payment. Run only with explicit approval for one purchase and the sandbox fixture (sandbox-tee-m at EGP 82 plus EGP 12 shipping). Do not attach API keys to the runner. Set ELEMENTS_TEST_RUN to a unique 16-character lowercase hex run identifier. Reusing the identifier stops at registration.
 
 Next.js listens on loopback. Playwright registers and prepares the cart through the API, fills checkout at 390 × 844, verifies the quote and test key, and submits a Stripe test Visa inside the hosted field. Only stage and outcome are available on the private /result path for ten minutes. If a run stops after initialization, inspect the order and the Stripe intent before considering further action. Never retry a payment automatically. Confirm the webhook and inventory movement independently in the isolated database.
+
+
+## Egyptian Paymob sandbox and 3-D Secure
+
+Use a separate Paymob API with `PAYMOB_CALLBACK_LISTENER=true` and the same port isolation as Stripe. Never enable both listeners in the same process. On the public port, only the signed transaction POST is dispatched to Nest. The GET return page does not write to the database. Keep the full API, the browser runner and its status endpoint private.
+
+The optional browser test uses the same private image as the Stripe check. Set `HOSTED_TEST_PROVIDER=paymob`, `PAYMOB_TEST_RUN` to a new 16-character lowercase hex identifier, and `QA_RETURN_ORIGIN` to the isolated HTTPS origin. A new identifier creates a customer and an order, so run only for an approved sandbox purchase. Do not configure automatic restarts. The runner opens the [Paymob test checkout](https://developers.paymob.com/paymob-docs/need-help/setup-guides/test-credentials) from ALTURA and submits the card once.
+
+With explicit approval, `QA_EMULATOR=success` enables a single successful response in the Mastercard ACS emulator for the EGP 94 fixture. This option belongs only on the sandbox test runner. It never enters an OTP, changes the storefront or writes a payment result. A challenge may be presented inside a frame or a new window. The test checks the gateway origin and emulator controls before interacting. CI intercepts all browser requests in the emulator tests and uses in-memory pages.
+
+### Investigating a pending payment
+
+1. Match the provider order ID, amount and currency in both systems. An intention ID alone does not prove a submitted transaction.
+2. Check the runner's gateway, emulator, submit and return flags separately. An issuer challenge can be pending even after the shopper clicks Pay. A return alone cannot authorize fulfillment.
+3. Check HTTP status codes on the callback service without reading query strings. If no POST arrived, check the provider's transaction status and delivery history before changing the signature verifier. If a POST arrived, inspect the response code and the normalized event receipt.
+4. Confirm the matching payment, order, inventory commitment and purchase movement together. Leave ambiguous attempts pending and use the operator inquiry procedure above when available. Never repeat a card submission to recover a missing callback.

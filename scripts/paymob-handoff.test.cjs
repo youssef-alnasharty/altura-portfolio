@@ -42,3 +42,66 @@ for (const stepwise of [true, false]) test('one submission with ' + (stepwise ? 
     assert.equal(await page.evaluate(() => window.submissions), 1);
   } finally { await browser.close(); }
 });
+
+const { checkoutObserver } = require('./paymob-challenge.cjs');
+const sandbox = {
+  publicKey: 'egy_pk_test_fixture', environment: 'sandbox', emulator: 'success',
+  provider: 'PAYMOB', currency: 'EGP', amount: 94, returnOrigin: 'https://return.test',
+};
+const acs = 'https://ap.gateway.mastercard.com';
+const simulator = `<h1>ACS Emulator for 3DS V2</h1>
+  <label>Authentication Result:
+    <select><option>(N) Not Authenticated</option><option>(Y) Authentication/Account Verification Successful</option></select>
+  </label>
+  <input type="submit" value="Submit" onclick="window.submits++">
+  <script>window.submits = 0</script>`;
+
+async function withSimulatedGateway(run) {
+  const { chromium } = require('@playwright/test');
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext();
+    await context.route('**/*', route => {
+      const url = new URL(route.request().url());
+      const body = url.hostname === 'shop.test' ? '<iframe src="' + acs + '/challenge"></iframe>'
+        : url.pathname === '/sensitive' ? simulator + '<input type="password">'
+        : url.pathname === '/unrecognized' ? simulator.replace('ACS Emulator', 'Card verification')
+        : url.hostname === 'return.test' ? 'Check your order' : simulator;
+      return route.fulfill({ contentType: 'text/html', body });
+    });
+    await run(context);
+  } finally { await browser.close(); }
+}
+
+test('complete the sandbox ACS emulator once across repeated polls and track the return separately', () =>
+  withSimulatedGateway(async context => {
+    const page = await context.newPage();
+    await page.goto('https://shop.test');
+    const challenge = page.frames().find(frame => frame.url() === acs + '/challenge');
+    const observer = checkoutObserver(context, sandbox);
+    await observer.poll();
+    await observer.poll();
+    assert.equal(await challenge.evaluate(() => window.submits), 1);
+    assert.equal(await challenge.locator('select').evaluate(el => el.selectedIndex), 1);
+    assert.deepEqual(observer.evidence, { gateway: true, emulator: true, submitted: true, returned: false });
+    await page.goto(sandbox.returnOrigin + '/payment-return?success=true');
+    await observer.poll();
+    assert.equal(observer.evidence.returned, true);
+  }));
+
+test('ignore unrelated origins, ordinary bank pages, sensitive inputs and non-test configuration', () =>
+  withSimulatedGateway(async context => {
+    const page = await context.newPage();
+    for (const url of [acs + '.example.org/', acs + '/sensitive', acs + '/unrecognized']) {
+      await page.goto(url);
+      await checkoutObserver(context, sandbox).poll();
+      assert.equal(await page.evaluate(() => window.submits), 0);
+    }
+    await page.goto(acs + '/challenge');
+    for (const override of [{ environment: 'production' }, { emulator: '' }, { publicKey: '' },
+      { amount: 95 }, { currency: 'USD' }, { provider: 'STRIPE' }]) {
+      await checkoutObserver(context, { ...sandbox, ...override }).poll();
+    }
+    assert.equal(await page.evaluate(() => window.submits), 0);
+    assert.equal(await page.locator('select').evaluate(el => el.selectedIndex), 0);
+  }));

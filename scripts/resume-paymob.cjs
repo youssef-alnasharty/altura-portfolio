@@ -3,7 +3,7 @@
 const { createServer } = require('node:http');
 const { chromium } = require('@playwright/test');
 const { setTimeout: wait } = require('node:timers/promises');
-const { submitCard, isCheckout } = require('./paymob-checkout.cjs');
+const { isCheckout } = require('./paymob-checkout.cjs');
 
 const state = { stage: 'starting', result: 'running' };
 const stage = value => { state.stage = value; };
@@ -15,7 +15,7 @@ const valid = () => process.env.RAILWAY_ENVIRONMENT_NAME === 'sandbox' &&
 async function main() {
   const { QA_PUBLIC_KEY: publicKey, QA_SESSION: clientSecret } = process.env;
   delete process.env.QA_SESSION;
-  if (!valid() || !/^egy_pk_test_/i.test(publicKey || '') || !clientSecret?.includes('test')) {
+  if (process.env.QA_INSPECT_ONLY !== 'true' || !valid() || !/^egy_pk_test_/i.test(publicKey || '') || !clientSecret?.includes('test')) {
     stage('invalid-or-expired'); state.result = 'failed'; return;
   }
   const target = new URL('https://accept.paymob.com/unifiedcheckout/');
@@ -31,54 +31,14 @@ async function main() {
     if (!response.ok()) throw Error();
     await page.waitForLoadState('domcontentloaded');
     if (!isCheckout(new URL(page.url()))) { stage('unexpected-destination'); throw Error(); }
+    // This diagnostic is deliberately read-only. An intention may already have a
+    // pending transaction, so reopening it must never submit another payment.
     stage('hosted-document');
-    if (process.env.QA_INSPECT_ONLY === 'true') {
-      // Structural hints only. Never emit labels, identifiers or field values.
-      const first = page.locator('input[inputmode="numeric"][maxlength="19"]:visible');
-      await first.waitFor({state: 'visible'});
-      assertCheckout();
-      function assertCheckout() {
-        if (!valid() || !isCheckout(new URL(page.url()))) throw Error();
-      }
-      const shapes = [];
-      const sample = async () => {
-        await wait(450);
-        assertCheckout();
-        const sizes = await page.locator('input:visible').evaluateAll(list => list.map(e =>
-          (e === document.activeElement ? 'f' : '') + e.value.length + '/' + e.value.replace(/\D/g, '').length));
-        shapes.push(sizes.join(','));
-      };
-      await first.click();
-      await sample();
-      for (const group of ['4111','1111','11111111']) {
-        if (!await page.locator('input:focus').count()) break;
-        await page.keyboard.type(group, {delay:90});
-        await sample();
-      }
-      for (const frame of page.frames()) {
-        const url = URL.parse(frame.url());
-        if (!url || !isCheckout(url)) { shapes.push('outside'); continue; }
-        const shape = await frame.locator('input:visible').evaluateAll(inputs => inputs.map(e => {
-          const hint = [e.id, e.name, e.autocomplete, e.placeholder, e.getAttribute('aria-label')].join(' ');
-          const hints = [/number/i, /card/i, /pan/i, /xxxx/i, /cvv|cvc/i, /exp|mm/i, /name/i, /\d{4}/, /phone/i];
-          return [e.type, e.maxLength, e.inputMode, e.placeholder.length, hints.map(r => +r.test(hint)).join('')].join(':');
-        }));
-        shapes.push(shape.join(','));
-      }
-      stage('shape-' + shapes.join('|'));
-      state.result = 'inspected';
-      return;
-    }
-    await submitCard(page, stage, valid);
-    for (let n = 0; n < 80; n++) {
-      await wait(1000);
-      const url = new URL(page.url());
-      if (url.origin === process.env.QA_RETURN_ORIGIN && url.pathname === '/payment-return') {
-        stage('returned'); state.result = 'returned'; return;
-      }
-      if (!isCheckout(url)) stage('external-confirmation');
-    }
-    stage('no-return');
+    const first = page.locator('input[inputmode="numeric"][maxlength="19"]:visible');
+    await first.waitFor({state: 'visible'});
+    if (!isCheckout(new URL(page.url()))) throw Error();
+    stage('hosted-form-visible');
+    state.result = 'inspected';
   } finally { await browser.close(); }
 }
 createServer((req,res) => {
