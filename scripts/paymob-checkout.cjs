@@ -40,14 +40,22 @@ async function submitCard(page, stage, valid) {
       if (!filled.has('number') && await number.count() === 1 && await number.isEditable()) {
         stage('card-number');
         await number.click();
-        await number.pressSequentially(fields[0][2], { delay: 80 });
-        await wait(500);
-        if ((await number.inputValue()).replace(/\D/g, '') !== fields[0][2]) {
-          await number.fill(fields[0][2]);
-          await number.blur();
-          await wait(400);
+        // The regional checkout removes the PAN input on the last digit.
+        // Check the prefix first, then require either a complete value or the new form.
+        const fixture = fields[0][2];
+        const digits = async () => (await number.inputValue()).replace(/\D/g, '');
+        await number.pressSequentially(fixture.slice(0, -1), { delay: 90 });
+        assert.ok(await digits() === fixture.slice(0, -1));
+        assert.ok(trusted(frame) && valid() && await number.evaluate(e => e === document.activeElement));
+        await page.keyboard.type(fixture.slice(-1));
+        await wait(600);
+        if (await number.isVisible()) {
+          assert.ok(await digits() === fixture);
+        } else {
+          stage('card-details');
+          await frame.locator('input[inputmode="numeric"][maxlength="5"]:visible').waitFor({timeout: 5000});
+          assert.ok(await frame.locator('input[type="password"][maxlength="3"]:visible').isVisible());
         }
-        assert.ok((await number.inputValue()).replace(/\D/g, '') === fields[0][2]);
         filled.add('number');
         stage('number-verified');
         continue;
@@ -60,11 +68,22 @@ async function submitCard(page, stage, valid) {
         if (!field || filled.has(field[0]) || !await input.isEditable()) continue;
         assert.ok(trusted(frame));
         await input.click();
-        await input.pressSequentially(field[2], { delay: 50 });
-        const value = (await input.inputValue()).trim();
-        if (!value || (field[0] === 'number' && value.replace(/\D/g, '') !== field[2])) continue;
+        stage('enter-' + field[0]);
+        if (['expiry', 'cvv'].includes(field[0])) {
+          const prefix = field[2].slice(0, -1);
+          await input.pressSequentially(prefix, { delay: 90 });
+          assert.ok((await input.inputValue()).replace(/\D/g, '') === prefix);
+          assert.ok(trusted(frame) && valid() && await input.evaluate(e => e === document.activeElement));
+          await page.keyboard.type(field[2].slice(-1));
+          await wait(450);
+        } else {
+          await input.pressSequentially(field[2], { delay: 60 });
+          if (!(await input.inputValue()).trim()) continue;
+          await input.blur();
+        }
         filled.add(field[0]);
         stage('filled-' + [...filled].join('-'));
+        break;
       }
       if (!choseCard && !filled.size) {
         const option = frame.getByText(/^(credit or debit cards?|credit and debit cards?|pay with card|credit \/ debit card|credit card|debit or credit card|cards?|bank cards?|credit\/debit cards?)$/i).first();
