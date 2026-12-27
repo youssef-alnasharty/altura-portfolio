@@ -172,3 +172,9 @@ Suggested wording for local evidence only
 > Tested Stripe and Paymob webhook handling against PostgreSQL with signed fixtures, verifying one inventory deduction per 12 concurrent duplicate deliveries.
 
 Keep any standalone provider account test separate from ALTURA checkout. A complete external claim needs an order, provider transaction, verified callback or inquiry, matching amount and currency, and a checked inventory movement in the isolated deployment.
+
+### Signed-in checkout and simultaneous recovery
+
+The provider suite also creates a customer order for EGP 94 (82 plus 12 shipping) per adapter. Anonymous access and an unrelated administrator identity both receive 404 at payment initialization. The customer can retry with the same key. A callback and an admin inquiry run concurrently. Both must return 201, and the database must show a confirmed order, one purchase movement and no remaining reservation. A paid retry must omit the checkout secret.
+
+The Stripe success fixture uses the amount, currency and status observed in an independent sandbox test. Identifiers and signing material are local. Six negative checks cover a live flag, absent flag, null flag, string flag and timestamps ten minutes behind or ahead. All must return 401 without recording a receipt or consuming the reservation. This is a local contract test. No Stripe endpoint delivers events to this suite.

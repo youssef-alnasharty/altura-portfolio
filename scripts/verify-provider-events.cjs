@@ -71,20 +71,33 @@ module.exports = async function verifyProviders({
       assert.equal((await health()).code, 200);
       assert.equal((await send('payments/maintenance/attention', undefined, buyer)).code, 403);
       const reconcile = (p) => send('payments/maintenance/' + p.id + '/reconcile', {}, admin);
-      const scenario = async (lost = false) => {
-        const f = await makeOrder();
+      const scenario = async (lost = false, signedIn = false) => {
+        const f = await makeOrder(signedIn);
         const token = randomUUID();
-        const init = () =>
+        const init = (auth = signedIn ? buyer : {}) =>
           send(
             'payments/initialize',
             { orderNumber: f.order.orderNumber, email: f.email },
-            { 'Idempotency-Key': token },
+            { ...auth, 'Idempotency-Key': token },
           );
+        if (signedIn) {
+          assert.equal((await init({})).code, 404);
+          assert.equal((await init(admin)).code, 404);
+          assert.equal(await db.payment.count({ where: { orderId: f.order.id } }), 0);
+        }
         if (lost) assert.equal((await init()).code, 502);
         const reply = await init();
         assert.equal(reply.code, lost && !stripe ? 409 : 201);
         const p = await db.payment.findFirstOrThrow({ where: { orderId: f.order.id } });
         assert.equal(await db.payment.count({ where: { orderId: f.order.id } }), 1);
+        if (signedIn) {
+          assert.equal(reply.body.payment.amount, 94);
+          assert.equal(reply.body.payment.currency, 'EGP');
+          const checkout = reply.body.checkout;
+          assert.equal(checkout.mode, stripe ? 'stripe_client_secret' : 'paymob_intention');
+          assert.ok(checkout.clientSecret && checkout.publicKey);
+          assert.ok((await init()).body.checkout.clientSecret === checkout.clientSecret);
+        }
         const notify = (kind = 'success', eventId = randomUUID(), valid = true) => {
           const minor =
             kind === 'missing'
@@ -174,13 +187,45 @@ module.exports = async function verifyProviders({
           );
           if (review) assert.ok(order.inventoryReleasedAt);
         };
-        return { p, notify, verify, ...f };
+        return { p, notify, verify, init, ...f };
       };
       console.log(mode, 'lost creation response');
       const lost = await scenario(true);
       assert.equal((await reconcile(lost.p)).body.resolved, true);
       assert.equal((await reconcile(lost.p)).body.duplicate, true);
       await lost.verify();
+      const customer = await scenario(false, true);
+      let deliver = customer.notify;
+      if (stripe) {
+        // Public event shape only. IDs, timestamps and signatures belong to the local test.
+        const event = {
+          id: 'evt_' + randomUUID(), type: 'payment_intent.succeeded', object: 'event',
+          livemode: false, data: { object: {
+            object: 'payment_intent', status: 'succeeded', id: customer.p.providerPaymentId,
+            latest_charge: 'ch_' + customer.p.providerPaymentId,
+            amount: 9400, amount_received: 9400, currency: 'egp',
+          } },
+        };
+        const submit = (body = event, offset = 0) => {
+          const t = Math.floor(Date.now() / 1000) + offset;
+          const signature = createHmac('sha256', secret).update(t + '.' + JSON.stringify(body)).digest('hex');
+          return send('payments/webhooks/stripe', body, { 'stripe-signature': 't=' + t + ',v1=' + signature });
+        };
+        for (const livemode of [true, undefined, null, 'false']) {
+          assert.equal((await submit({ ...event, livemode })).code, 401);
+        }
+        for (const offset of [-600, 600]) assert.equal((await submit(event, offset)).code, 401);
+        assert.equal(await db.paymentWebhookEvent.count({ where: { paymentId: customer.p.id } }), 0);
+        assert.deepEqual(await stock(customer.id), [1, 1]);
+        deliver = submit;
+      }
+      const results = await Promise.all([deliver(), reconcile(customer.p)]);
+      assert.deepEqual(results.map(r => r.code), [201, 201]);
+      await customer.verify();
+      const paid = (await customer.init()).body;
+      assert.equal(paid.payment.status, 'PAID');
+      assert.ok(!paid.checkout.clientSecret);
+      console.log('PASS', mode, 'signed-in order, ownership, simultaneous inquiry and callback, paid replay');
       const race = await scenario();
       const route = 'payments/maintenance/' + race.p.id + '/reconcile';
       assert.equal((await send(route, {})).code, 401);

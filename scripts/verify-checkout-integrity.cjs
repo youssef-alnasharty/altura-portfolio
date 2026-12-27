@@ -510,10 +510,15 @@ async function verify(db, admin, env, retryCount, tmp) {
   await assert.rejects(setStock(last, 0), /Inventory_reserved_within_quantity|23514/);
   await require('./verify-provider-events.cjs')({
     db, env, tmp, admin, buyer, stock, expire, release,
-    makeOrder: async () => {
+    makeOrder: async (signedIn = false) => {
       const id = variants.shift().id;
       await setStock(id, 1);
-      const g = await guest(id);
+      // One customer order per adapter uses a fixed subtotal and the seeded shipping method.
+      if (signedIn) {
+        await db.productVariant.update({ where: { id }, data: { price: 82 } });
+        assert.equal((await add({ headers: buyer }, id)).status, 201);
+      }
+      const g = signedIn ? { ...person, key: randomUUID() } : await guest(id);
       await quote(g);
       const placed = await place(g);
       assert.equal(placed.status, 201);

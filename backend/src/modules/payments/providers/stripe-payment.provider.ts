@@ -116,7 +116,7 @@ export class StripePaymentProvider implements PaymentProviderAdapter {
       throw new UnauthorizedException('Invalid Stripe webhook payload');
     }
 
-    if (payload.livemode === true) throw new UnauthorizedException('Live events disabled');
+    if (payload.livemode !== false) throw new UnauthorizedException('Expected a Stripe test event');
     if (!payload.id || !payload.type || !payload.data?.object) {
       throw new UnauthorizedException('Malformed Stripe webhook event');
     }

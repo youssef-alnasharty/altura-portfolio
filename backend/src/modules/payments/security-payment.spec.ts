@@ -148,7 +148,7 @@ describe('Stripe provider fixtures', () => {
   const provider = new StripePaymentProvider(new ConfigService({ STRIPE_WEBHOOK_SECRET: stripeSecret }));
 
   function stripeFixture(type: string, object: Record<string, unknown>) {
-    const payload = { id: 'evt_fixture_1', type, created: Math.floor(Date.now() / 1000), data: { object } };
+    const payload = { id: 'evt_fixture_1', livemode: false, type, created: Math.floor(Date.now() / 1000), data: { object } };
     const raw = Buffer.from(JSON.stringify(payload));
     const timestamp = Math.floor(Date.now() / 1000);
     const signature = createHmac('sha256', stripeSecret).update(`${timestamp}.${raw.toString('utf8')}`).digest('hex');
@@ -182,7 +182,7 @@ describe('Stripe provider fixtures', () => {
     const fixture = stripeFixture('payment_intent.succeeded', { id: 'pi_fixture_1', amount_received: 12500, currency: 'egp' });
     expect(() => provider.parseWebhook(fixture.raw, 't=1,v1=bad')).toThrow('Stripe webhook timestamp is too old');
     const malformed = stripeFixture('payment_intent.succeeded', { id: 'pi_fixture_1' });
-    const malformedBody = Buffer.from(JSON.stringify({ id: 'evt_fixture_2', type: 'payment_intent.succeeded', data: {} }));
+    const malformedBody = Buffer.from(JSON.stringify({ id: 'evt_fixture_2', livemode: false, type: 'payment_intent.succeeded', data: {} }));
     const timestamp = Math.floor(Date.now() / 1000);
     const signature = createHmac('sha256', stripeSecret).update(`${timestamp}.${malformedBody.toString('utf8')}`).digest('hex');
     expect(() => provider.parseWebhook(malformedBody, `t=${timestamp},v1=${signature}`)).toThrow('Malformed Stripe webhook event');
