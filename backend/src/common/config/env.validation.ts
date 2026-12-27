@@ -118,6 +118,7 @@ export const envValidationSchema = Joi.object({
   STRIPE_PUBLISHABLE_KEY: requiredFor('stripe', Joi.string().min(8)),
   STRIPE_WEBHOOK_SECRET: requiredFor('stripe', Joi.string().min(16)),
 
+  PAYMOB_API_KEY: Joi.string().allow('').optional(),
   PAYMOB_BASE_URL: Joi.string().uri().default('https://accept.paymob.com'),
   PAYMOB_SECRET_KEY: requiredFor('paymob', Joi.string().min(8)),
   PAYMOB_PUBLIC_KEY: requiredFor('paymob', Joi.string().min(8)),
@@ -137,12 +138,21 @@ export const envValidationSchema = Joi.object({
   DEMO_LOGIN_ENABLED: Joi.boolean().default(false),
   DEMO_LOGIN_MODE: Joi.string().valid('local', 'hosted').default('local'),
 }).custom((value, helpers) => {
+  if (value.PAYMENT_MODE === 'stripe' &&
+      (!value.STRIPE_SECRET_KEY?.startsWith('sk_test_') || !value.STRIPE_PUBLISHABLE_KEY?.startsWith('pk_test_'))) {
+    return helpers.message({ custom: 'Stripe requires test keys' });
+  }
+  if (value.PAYMENT_MODE === 'paymob' &&
+      (!/^egy_sk_test_/i.test(value.PAYMOB_SECRET_KEY) || !/^egy_pk_test_/i.test(value.PAYMOB_PUBLIC_KEY) ||
+       value.PAYMOB_BASE_URL !== 'https://accept.paymob.com')) {
+    return helpers.message({ custom: 'Use Egypt Paymob test keys and the approved origin' });
+  }
   if (!value.PORTFOLIO_DEMO_ENABLED) return value;
   try {
     const database = new URL(value.DATABASE_URL);
     if (!['postgres:', 'postgresql:'].includes(database.protocol) || database.pathname !== '/altura_demo') return helpers.message({custom:'Portfolio profile requires the dedicated altura_demo PostgreSQL database'});
     if (value.PAYMENT_MODE !== 'mock' || value.DEMO_LOGIN_ENABLED !== true || value.DEMO_LOGIN_MODE !== 'hosted') return helpers.message({custom:'Portfolio profile requires hosted demo login and simulated payments'});
-    if (['STRIPE_SECRET_KEY', 'PAYMOB_SECRET_KEY', 'RESEND_API_KEY', 'SMTP_PASSWORD'].some(key => value[key])) return helpers.message({custom:'Portfolio profile rejects outbound email and real payment credentials'});
+    if (['STRIPE_SECRET_KEY', 'PAYMOB_SECRET_KEY', 'PAYMOB_API_KEY', 'RESEND_API_KEY', 'SMTP_PASSWORD'].some(key => value[key])) return helpers.message({custom:'Portfolio profile rejects outbound email and real payment credentials'});
   } catch { return helpers.error('any.invalid'); }
   value.SUPPORT_EMAIL_WORKER_ENABLED = false;
   value.GUEST_SESSION_TTL = '1d';

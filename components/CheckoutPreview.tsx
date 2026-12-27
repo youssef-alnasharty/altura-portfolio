@@ -1,5 +1,6 @@
 "use client";
 
+import { SandboxPayment, type SandboxSession } from "./SandboxPayment";
 import { PromotionBreakdown } from "./PromotionBreakdown";
 import type { PromotionLine, PromotionSummary } from "@/lib/promotion-types";
 import { LoadingState } from "@/components/LoadingState";
@@ -181,6 +182,8 @@ export function CheckoutPreview() {
   } = useCart();
 
   const portfolio = process.env.NEXT_PUBLIC_PORTFOLIO_DEMO === "true";
+  const sandbox = !portfolio && process.env.NEXT_PUBLIC_PAYMENT_SANDBOX === "true";
+  const [session, setSession] = useState<SandboxSession | null>(null);
   const demoStarted = useRef(false);
   const [loginFailed, setLoginFailed] = useState(false);
   const [retrying, setRetrying] = useState(false);
@@ -433,6 +436,9 @@ export function CheckoutPreview() {
   async function handlePay(e: FormEvent) {
     e.preventDefault();
     if (!lines.length) return;
+    if (sandbox && paymentMethod === "CARD" && !isSignedIn) {
+      setError("Sign in before starting a sandbox payment."); return;
+    }
     const fe: Record<string, string> = {};
     if (!email.trim()) fe.email = "Enter an email address";
     if (!firstName.trim()) fe.firstName = "Enter a first name";
@@ -441,7 +447,7 @@ export function CheckoutPreview() {
     if (!city.trim()) fe.city = "Enter a city";
     if (!region) fe.region = "Select a state / province";
     if (!phone.trim()) fe.phone = "Enter a phone number";
-    if (paymentMethod === "CARD") {
+    if (paymentMethod === "CARD" && !sandbox) {
       if (!cardNumber.trim()) fe.cardNumber = "Enter a card number";
       if (!exp.trim()) fe.exp = "Enter an expiry date";
       if (!cvc.trim()) fe.cvc = "Enter a security code";
@@ -537,7 +543,7 @@ export function CheckoutPreview() {
       if (paymentMethod === "CARD") {
         const pay = await request<{
           payment: { id: string };
-          checkout: { mode: string };
+          checkout: Omit<SandboxSession, "orderNumber">;
         }>("/payments/initialize", {
           method: "POST",
           headers: { "Idempotency-Key": keys.payment },
@@ -546,6 +552,10 @@ export function CheckoutPreview() {
             email: ord.order.email,
           }),
         });
+        if (sandbox) {
+          setSession({ ...pay.checkout, orderNumber: ord.order.orderNumber });
+          return;
+        }
         if (pay.checkout.mode !== "mock")
           throw new UserActionError("mock-only");
         const done = await request<{ status: string }>(
@@ -584,6 +594,8 @@ export function CheckoutPreview() {
       setBusy(false);
     }
   }
+
+  if (sandbox && session) return <SandboxPayment session={session} />;
 
   if (mergeFailed || loginFailed || (!lines.length && cartError && !cartLoading)) {
     return <main className="bchk customer-checkout">
@@ -943,7 +955,12 @@ export function CheckoutPreview() {
                     </label>
                   ))}
                 </fieldset>
-                {paymentMethod === "CARD" ? (
+                {paymentMethod === "CARD" && sandbox ? (
+                  <p className="bchk-secure" style={{ padding: 16 }}>
+                    Sandbox only. Enter test payment details with the provider after placing your order.
+                    {!isSignedIn && <Link href="/account/login"> Sign in to continue</Link>}
+                  </p>
+                ) : paymentMethod === "CARD" ? (
                   <div className="bchk-payCollapse is-open">
                     <div className="bchk-payCollapseInner">
                       <div className="bchk-cardForm">
@@ -1028,7 +1045,7 @@ export function CheckoutPreview() {
               {busy
                 ? "Processing…"
                 : paymentMethod === "CARD"
-                  ? portfolio ? "Simulate payment" : "Pay now"
+                  ? portfolio ? "Simulate payment" : sandbox ? "Continue to test payment" : "Pay now"
                   : "Place order"}
             </button>
 

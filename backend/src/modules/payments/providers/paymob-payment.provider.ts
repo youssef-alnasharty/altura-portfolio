@@ -85,7 +85,7 @@ export class PaymobPaymentProvider implements PaymentProviderAdapter {
     let response: Response;
     try {
       response = await fetch(`${baseUrl}/v1/intention/`, {
-        method: 'POST',
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
         headers: {
           Authorization: `Token ${secretKey}`,
           'Content-Type': 'application/json',
@@ -97,9 +97,9 @@ export class PaymobPaymentProvider implements PaymentProviderAdapter {
     }
 
     const payload = (await response.json().catch(() => ({}))) as PaymobIntentionResponse;
-    if (!response.ok || !payload.id || !payload.client_secret) {
+    if (!response.ok || !payload.id || !payload.client_secret || !this.integerValue(payload.intention_order_id)) {
       throw new BadGatewayException(
-        payload.detail ?? payload.message ?? 'Paymob payment initialization failed',
+        'Paymob payment initialization failed',
       );
     }
 
@@ -109,7 +109,7 @@ export class PaymobPaymentProvider implements PaymentProviderAdapter {
         payload.intention_order_id === undefined ? undefined : String(payload.intention_order_id),
       checkoutSecret: payload.client_secret,
       publicKey: this.config.get<string>('PAYMOB_PUBLIC_KEY')?.trim() || undefined,
-      status: payload.confirmed ? PaymentStatus.PAID : PaymentStatus.REQUIRES_ACTION,
+      status: PaymentStatus.REQUIRES_ACTION,
       metadata: {
         paymobStatus: payload.status ?? null,
         specialReference: `altura_${input.paymentId}`,
@@ -123,12 +123,49 @@ export class PaymobPaymentProvider implements PaymentProviderAdapter {
   } {
     const secret = this.config.get<string>('PAYMOB_HMAC_SECRET')?.trim();
     if (!secret) throw new ServiceUnavailableException('Paymob HMAC secret is not configured');
-    if (!hmac) throw new UnauthorizedException('Missing Paymob hmac query parameter');
+    if (typeof hmac !== 'string' || !hmac) throw new UnauthorizedException('Missing Paymob hmac query parameter');
     if (!body || typeof body !== 'object') throw new UnauthorizedException('Malformed Paymob webhook');
 
     const payload = body as JsonObject;
     const obj = this.objectField(payload, 'obj');
     this.verifyHmac(obj, hmac, secret);
+    return { payload, event: this.transactionEvent(obj) };
+  }
+
+  private async post(path: string, body: JsonObject): Promise<JsonObject> {
+    const response = await fetch('https://accept.paymob.com' + path, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    }).catch(() => null);
+    if (!response?.ok) throw new BadGatewayException('Paymob inquiry failed');
+    return await response.json() as JsonObject;
+  }
+
+  async inquire(order: string | null, paymentId: string): Promise<ProviderWebhookEvent> {
+    const apiKey = this.config.get<string>('PAYMOB_API_KEY');
+    if (!apiKey) throw new ServiceUnavailableException('Paymob inquiry is not configured');
+    const auth = await this.post('/api/auth/tokens', { api_key: apiKey });
+    if (typeof auth.token !== 'string' || !auth.token) throw new BadGatewayException('Missing inquiry token');
+    const ref = 'altura_' + paymentId;
+    const data = await this.post('/api/ecommerce/orders/transaction_inquiry', {
+      auth_token: auth.token, ...(order ? { order_id: order } : { merchant_order_id: ref }),
+    });
+    const event = this.transactionEvent(data);
+    if (data.is_live === true || (order ? event.providerOrderId !== order : event.merchantReference !== ref)) {
+      throw new BadGatewayException('Unexpected Paymob order');
+    }
+    return { ...event, eventType: 'paymob.inquiry', externalEventId: 'inquiry:' + event.externalEventId };
+  }
+
+  private transactionEvent(obj: JsonObject): ProviderWebhookEvent {
+    const methods = this.paymentMethodIds();
+    if (methods.length && !methods.includes(Number(obj.integration_id))) {
+      throw new UnauthorizedException('Unexpected Paymob integration');
+    }
+    if (!this.integerValue(obj.id) || typeof obj.pending !== 'boolean' || typeof obj.success !== 'boolean' ||
+        typeof obj.is_voided !== 'boolean' || typeof obj.is_refunded !== 'boolean') {
+      throw new UnauthorizedException('Invalid Paymob transaction');
+    }
 
     const transactionId = this.stringValue(obj.id);
     const paymobOrder = this.objectField(obj, 'order');
@@ -139,6 +176,7 @@ export class PaymobPaymentProvider implements PaymentProviderAdapter {
       obj.merchant_order_id ?? paymobOrder.merchant_order_id,
     );
     const providerOrderId = this.stringValue(paymobOrder.id);
+    if (!this.integerValue(providerOrderId)) throw new UnauthorizedException('Invalid Paymob order');
     const amountMinor = this.integerValue(obj.amount_cents);
     const currency = typeof obj.currency === 'string' ? obj.currency.toUpperCase() : undefined;
     const success = obj.success === true;
@@ -156,8 +194,10 @@ export class PaymobPaymentProvider implements PaymentProviderAdapter {
       status = PaymentStatus.CANCELLED;
     } else if (pending) {
       status = PaymentStatus.REQUIRES_ACTION;
-    } else if (success) {
+    } else if (success && obj.error_occured === false && (obj.is_capture === true || (obj.is_standalone_payment === true && obj.is_auth === false))) {
       status = PaymentStatus.PAID;
+    } else if (success) {
+      status = PaymentStatus.REQUIRES_ACTION;
     } else {
       status = PaymentStatus.FAILED;
     }
@@ -168,11 +208,10 @@ export class PaymobPaymentProvider implements PaymentProviderAdapter {
       String(success),
       String(refunded),
       String(voided),
+      status,
     ].join(':');
 
     return {
-      payload,
-      event: {
         provider: PaymentProvider.PAYMOB,
         externalEventId,
         eventType: 'TRANSACTION',
@@ -186,7 +225,6 @@ export class PaymobPaymentProvider implements PaymentProviderAdapter {
         currency,
         failureReason: success ? undefined : this.paymobFailureReason(obj),
         occurredAt: typeof obj.created_at === 'string' ? new Date(obj.created_at) : undefined,
-      },
     };
   }
 

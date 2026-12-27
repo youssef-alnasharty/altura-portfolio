@@ -3,6 +3,7 @@ import {
   Body,
   Controller,
   Headers,
+  Get,
   Param,
   Post,
   Query,
@@ -10,6 +11,10 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiHeader, ApiTags } from '@nestjs/swagger';
+import { UserRole } from '@prisma/client';
+import { Roles } from '../../common/auth/roles.decorator';
+import { JwtAuthGuard } from '../../common/auth/jwt-auth.guard';
+import { RolesGuard } from '../../common/auth/roles.guard';
 import { AuthenticatedRequest } from '../../common/auth/auth-user';
 import { OptionalJwtAuthGuard } from '../../common/auth/optional-jwt-auth.guard';
 import { InitializePaymentDto } from './dto/initialize-payment.dto';
@@ -27,6 +32,24 @@ interface RawWebhookRequest {
 @Controller('payments')
 export class PaymentsController {
   constructor(private readonly payments: PaymentsService) {}
+
+  @Get('maintenance/attention')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
+  attention() { return this.payments.attention(); }
+
+  @Post('maintenance/:id/reconcile')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
+  reconcile(@Param('id') id: string) { return this.payments.reconcile(id); }
+
+  @Post('maintenance/events/:id/replay')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(UserRole.ADMIN)
+  replay(@Param('id') id: string) { return this.payments.replay(id); }
 
   @Post('initialize')
   @ApiBearerAuth()

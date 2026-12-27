@@ -1,0 +1,271 @@
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const { randomBytes, randomUUID, createHmac } = require('node:crypto');
+const { setTimeout: wait } = require('node:timers/promises');
+const path = require('node:path');
+const key = () => randomBytes(24).toString('hex');
+
+module.exports = async function verifyProviders({
+  db,
+  env,
+  tmp,
+  admin,
+  buyer,
+  makeOrder,
+  stock,
+  expire,
+  release,
+}) {
+  for (const mode of ['stripe', 'paymob']) {
+    const stripe = mode === 'stripe',
+      port = stripe ? '4611' : '4612',
+      base = 'http://127.0.0.1:' + port + '/api/v1/';
+    const secret = key();
+    const cfg = stripe
+      ? {
+          STRIPE_SECRET_KEY: 'sk_test_' + key(),
+          STRIPE_PUBLISHABLE_KEY: 'pk_test_' + key(),
+          STRIPE_WEBHOOK_SECRET: secret,
+        }
+      : {
+          PAYMOB_SECRET_KEY: 'egy_sk_test_' + key(),
+          PAYMOB_PUBLIC_KEY: 'egy_pk_test_' + key(),
+          PAYMOB_HMAC_SECRET: secret,
+          PAYMOB_API_KEY: key(),
+          PAYMOB_PAYMENT_METHOD_IDS: '17',
+          PAYMOB_NOTIFICATION_URL: 'https://example.org/callback',
+          PAYMOB_REDIRECTION_URL: 'https://example.org/return',
+        };
+    const child = spawn(
+      process.execPath,
+      [
+        '--require',
+        path.join(__dirname, 'payment-fixtures.cjs'),
+        path.join(__dirname, '../backend/dist/src/main.js'),
+      ],
+      { cwd: tmp, env: { ...env, ...cfg, PORT: port, PAYMENT_MODE: mode }, stdio: 'ignore' },
+    );
+    const send = async (route, data, headers = {}) => {
+      const r = await fetch(base + route, {
+        method: data ? 'POST' : 'GET',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify(data),
+        redirect: 'error',
+        signal: AbortSignal.timeout(16000),
+      });
+      return { code: r.status, body: await r.json() };
+    };
+    try {
+      for (let i = 0; i < 100; i++) {
+        assert.equal(child.exitCode, null, mode + ' fixture server exited');
+        if (
+          await fetch(base + 'health')
+            .then((r) => r.ok)
+            .catch(() => false)
+        )
+          break;
+        await wait(150);
+      }
+      const health = () => send('payments/maintenance/attention', undefined, admin);
+      assert.equal((await send('payments/maintenance/attention')).code, 401);
+      assert.equal((await health()).code, 200);
+      assert.equal((await send('payments/maintenance/attention', undefined, buyer)).code, 403);
+      const reconcile = (p) => send('payments/maintenance/' + p.id + '/reconcile', {}, admin);
+      const scenario = async (lost = false) => {
+        const f = await makeOrder();
+        const token = randomUUID();
+        const init = () =>
+          send(
+            'payments/initialize',
+            { orderNumber: f.order.orderNumber, email: f.email },
+            { 'Idempotency-Key': token },
+          );
+        if (lost) assert.equal((await init()).code, 502);
+        const reply = await init();
+        assert.equal(reply.code, lost && !stripe ? 409 : 201);
+        const p = await db.payment.findFirstOrThrow({ where: { orderId: f.order.id } });
+        assert.equal(await db.payment.count({ where: { orderId: f.order.id } }), 1);
+        const notify = (kind = 'success', eventId = randomUUID(), valid = true) => {
+          const minor =
+            kind === 'missing'
+              ? undefined
+              : Math.round(Number(p.amount) * 100) + (kind === 'wrong' ? 1 : 0);
+          const currency = kind === 'noCurrency' ? undefined : kind === 'currency' ? 'USD' : 'EGP';
+          const sign = (alg, value) =>
+            createHmac(alg, valid ? secret : key())
+              .update(value)
+              .digest('hex');
+          if (stripe) {
+            const body = {
+              id: eventId,
+              livemode: false,
+              type:
+                kind === 'failed' ? 'payment_intent.payment_failed' : 'payment_intent.succeeded',
+              data: {
+                object: {
+                  id: p.providerPaymentId,
+                  latest_charge: 'ch_' + p.providerPaymentId,
+                  amount_received: minor,
+                  currency,
+                  client_secret: 'omit-fixture',
+                },
+              },
+            };
+            const t = Math.floor(Date.now() / 1000);
+            return send('payments/webhooks/stripe', body, {
+              'stripe-signature':
+                't=' + t + ',v1=' + sign('sha256', t + '.' + JSON.stringify(body)),
+            });
+          }
+          const obj = {
+            amount_cents: minor,
+            created_at: '2026-12-26T14:00:00Z',
+            currency,
+            error_occured: kind === 'failed',
+            has_parent_transaction: false,
+            id: Number(p.providerOrderId) + 500,
+            integration_id: 17,
+            is_3d_secure: true,
+            is_auth: false,
+            is_capture: false,
+            is_refunded: false,
+            is_standalone_payment: true,
+            is_voided: false,
+            order: { id: Number(p.providerOrderId) },
+            owner: 1,
+            pending: false,
+            source_data: { pan: '1234', sub_type: 'Visa', type: 'card' },
+            success: kind !== 'failed',
+          };
+          const raw = [
+            minor,
+            obj.created_at,
+            currency,
+            obj.error_occured,
+            false,
+            obj.id,
+            17,
+            true,
+            false,
+            false,
+            false,
+            true,
+            false,
+            obj.order.id,
+            1,
+            false,
+            '1234',
+            'Visa',
+            'card',
+            obj.success,
+          ].join('');
+          return send('payments/webhooks/paymob?hmac=' + sign('sha512', raw), {
+            type: 'TRANSACTION',
+            obj,
+          });
+        };
+        const verify = async (review = false) => {
+          const order = await db.order.findUniqueOrThrow({ where: { id: f.order.id } });
+          assert.equal(order.status, review ? 'PAYMENT_REVIEW' : 'CONFIRMED');
+          assert.deepEqual(await stock(f.id), review ? [1, 0] : [0, 0]);
+          assert.equal(
+            await db.inventoryMovement.count({ where: { referenceId: order.id, quantity: -1 } }),
+            review ? 0 : 1,
+          );
+          if (review) assert.ok(order.inventoryReleasedAt);
+        };
+        return { p, notify, verify, ...f };
+      };
+      console.log(mode, 'lost creation response');
+      const lost = await scenario(true);
+      assert.equal((await reconcile(lost.p)).body.resolved, true);
+      assert.equal((await reconcile(lost.p)).body.duplicate, true);
+      await lost.verify();
+      const race = await scenario();
+      const route = 'payments/maintenance/' + race.p.id + '/reconcile';
+      assert.equal((await send(route, {})).code, 401);
+      assert.equal((await send(route, {}, buyer)).code, 403);
+      const before = await db.paymentWebhookEvent.count();
+      assert.equal((await race.notify('success', randomUUID(), false)).code, 401);
+      assert.equal(await db.paymentWebhookEvent.count(), before);
+      await db.$executeRawUnsafe(
+        `CREATE FUNCTION fail_receipt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'QA storage outage'; END $$`,
+      );
+      await db.$executeRawUnsafe(
+        'CREATE TRIGGER fail_receipt BEFORE INSERT ON "PaymentWebhookEvent" FOR EACH ROW EXECUTE FUNCTION fail_receipt()',
+      );
+      assert.equal((await race.notify()).code, 500);
+      await db.$executeRawUnsafe('DROP TRIGGER fail_receipt ON "PaymentWebhookEvent"');
+      await db.$executeRawUnsafe('DROP FUNCTION fail_receipt()');
+      assert.equal(await db.paymentWebhookEvent.count(), before);
+      assert.deepEqual(await stock(race.id), [1, 1]);
+      const id = randomUUID();
+      const replies = await Promise.all(
+        Array.from({ length: 12 }, () => race.notify('success', id)),
+      );
+      assert.ok(
+        replies.every((r) => r.code === 201),
+        mode + ' concurrent callbacks ' + replies.map((r) => r.code),
+      );
+      assert.equal(await db.paymentWebhookEvent.count({ where: { paymentId: race.p.id } }), 1);
+      const stored = await db.paymentWebhookEvent.findFirstOrThrow({
+        where: { paymentId: race.p.id },
+      });
+      assert.doesNotMatch(JSON.stringify(stored.payload), /client_secret|source_data|omit-fixture/);
+      assert.equal((await reconcile(race.p)).code, 201);
+      await race.notify('failed');
+      await race.verify();
+      assert.equal(
+        (await db.payment.findUniqueOrThrow({ where: { id: race.p.id } })).status,
+        'PAID',
+      );
+      console.log(mode, 'duplicate delivery and stale failure passed');
+      for (const kind of ['missing', 'noCurrency', 'wrong', 'currency', 'late', 'released']) {
+        const f = await scenario();
+        if (kind === 'late' || kind === 'released') await expire(f.order);
+        if (kind === 'released') await release();
+        assert.equal((await f.notify(kind)).code, 201);
+        await f.verify(true);
+      }
+      const failed = await scenario();
+      assert.equal((await failed.notify('failed')).code, 201);
+      assert.equal(
+        (await db.payment.findUniqueOrThrow({ where: { id: failed.p.id } })).status,
+        'FAILED',
+      );
+      assert.deepEqual(await stock(failed.id), [1, 1]);
+      assert.equal((await failed.notify()).code, 201);
+      await failed.verify();
+      const interrupted = await scenario();
+      await db.$executeRawUnsafe(
+        `CREATE FUNCTION fail_event() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'QA interruption'; END $$`,
+      );
+      await db.$executeRawUnsafe(
+        `CREATE TRIGGER fail_event BEFORE UPDATE OF "processedAt" ON "PaymentWebhookEvent" FOR EACH ROW EXECUTE FUNCTION fail_event()`,
+      );
+      assert.equal((await interrupted.notify()).code, 500);
+      await db.$executeRawUnsafe('DROP TRIGGER fail_event ON "PaymentWebhookEvent"');
+      await db.$executeRawUnsafe('DROP FUNCTION fail_event()');
+      assert.deepEqual(await stock(interrupted.id), [1, 1]);
+      const stats = (await health()).body;
+      assert.equal(stats.unprocessed, 1);
+      assert.equal(stats.reviews, 6);
+      const replay = 'payments/maintenance/events/' + stats.events[0].id + '/replay';
+      assert.equal((await send(replay, {}, admin)).code, 201);
+      assert.equal((await send(replay, {}, admin)).body.duplicate, true);
+      await interrupted.verify();
+      assert.equal((await health()).body.unprocessed, 0);
+      console.log(
+        'PASS',
+        mode,
+        'local signed fixtures, 12 concurrent deliveries, 6 reviews, inquiry, rollback and replay',
+      );
+    } finally {
+      if (child.exitCode === null)
+        await new Promise((resolve) => {
+          child.once('exit', resolve);
+          child.kill();
+        });
+    }
+  }
+};

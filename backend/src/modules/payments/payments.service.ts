@@ -305,13 +305,103 @@ export class PaymentsService {
   }
 
   async handleStripeWebhook(rawBody: Buffer, signature: string | undefined) {
+    this.assertExternalMode(PaymentProvider.STRIPE);
     const parsed = this.stripeProvider.parseWebhook(rawBody, signature);
+    if (!['payment_intent.succeeded', 'payment_intent.payment_failed', 'payment_intent.canceled', 'charge.refunded'].includes(parsed.event.eventType)) {
+      return { received: true, ignored: true };
+    }
     return this.processWebhookEvent(parsed.event, parsed.payload);
   }
 
   async handlePaymobWebhook(body: unknown, hmac: string | undefined) {
+    this.assertExternalMode(PaymentProvider.PAYMOB);
     const parsed = this.paymobProvider.parseTransactionWebhook(body, hmac);
     return this.processWebhookEvent(parsed.event, parsed.payload);
+  }
+
+  private assertExternalMode(provider: PaymentProvider) {
+    if (provider === PaymentProvider.MOCK || provider === PaymentProvider.CASH_ON_DELIVERY ||
+        provider !== this.configuredProvider() || portfolioDemo(this.config)) {
+      throw new ForbiddenException('External payment operations are disabled for this profile');
+    }
+  }
+
+  async attention() {
+    const provider = this.configuredProvider();
+    this.assertExternalMode(provider);
+    const pending = { provider, processedAt: null };
+    const active = { provider, status: { in: ACTIVE_PAYMENT_STATUSES } };
+    const review = { status: OrderStatus.PAYMENT_REVIEW, payments: { some: { provider } } };
+    const [awaiting, unprocessed, reviews, attempts, events, orders] = await this.prisma.$transaction([
+      this.prisma.payment.count({ where: active }),
+      this.prisma.paymentWebhookEvent.count({ where: pending }),
+      this.prisma.order.count({ where: review }),
+      this.prisma.payment.findMany({ where: active, orderBy: { createdAt: 'asc' }, take: 25,
+        select: { id: true, status: true, createdAt: true, providerInitStartedAt: true } }),
+      this.prisma.paymentWebhookEvent.findMany({ where: pending, orderBy: { createdAt: 'asc' }, take: 25,
+        select: { id: true, createdAt: true, processingError: true } }),
+      this.prisma.order.findMany({ where: review, orderBy: { updatedAt: 'asc' }, take: 25,
+        select: { id: true, updatedAt: true, inventoryReleasedAt: true, inventoryCommittedAt: true,
+          webhookEvents: { where: { processingError: { not: null } }, orderBy: { processedAt: 'asc' },
+            take: 1, select: { processedAt: true, processingError: true } } } }),
+    ], { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+    const age = (time: Date) => Math.max(0, Date.now() - time.getTime());
+    return { awaiting, unprocessed, reviews,
+      attempts: attempts.map(a => ({ ...a, ageMs: age(a.createdAt) })),
+      events: events.map(e => ({ ...e, ageMs: age(e.createdAt) })),
+      orders: orders.map(o => ({ ...o, ageMs: age(o.webhookEvents[0]?.processedAt ?? o.updatedAt) })) };
+  }
+
+  async replay(id: string) {
+    const row = await this.prisma.paymentWebhookEvent.findUnique({ where: { id } });
+    if (!row) throw new NotFoundException('Event not found');
+    this.assertExternalMode(row.provider);
+    if (row.processedAt) return { duplicate: true };
+    return this.processWebhookEvent(this.restore(row.payload), null);
+  }
+
+  async reconcile(id: string) {
+    const payment = await this.prisma.payment.findUnique({ where: { id } });
+    if (!payment) throw new NotFoundException('Payment not found');
+    this.assertExternalMode(payment.provider);
+    const event = payment.provider === PaymentProvider.STRIPE
+      ? await this.stripeProvider.inquire(payment.providerPaymentId)
+      : await this.paymobProvider.inquire(payment.providerOrderId, payment.id);
+    if (!event) return { resolved: false, status: payment.status };
+    if (!payment.providerOrderId && event.provider === PaymentProvider.PAYMOB) {
+      // Only a server-authenticated lookup by our unique reference can recover a lost creation response.
+      await this.prisma.payment.updateMany({
+        where: { id, providerOrderId: null, providerPaymentId: null, providerInitStartedAt: { not: null } },
+        data: { providerOrderId: event.providerOrderId },
+      });
+    }
+    const result = await this.processWebhookEvent({ ...event, localPaymentId: id }, null);
+    const latest = await this.prisma.payment.findUniqueOrThrow({ where: { id }, include: { order: true } });
+    return { duplicate: result.duplicate, status: latest.status, orderStatus: latest.order.status,
+      resolved: !ACTIVE_PAYMENT_STATUSES.includes(latest.status) && latest.order.status !== OrderStatus.PAYMENT_REVIEW };
+  }
+
+  private restore(payload: Prisma.JsonValue): ProviderWebhookEvent {
+    const saved = payload as unknown as { version: number; event: ProviderWebhookEvent };
+    if (saved?.version !== 1 || !saved.event) throw new ConflictException('Legacy event needs provider inquiry');
+    return { ...saved.event, occurredAt: saved.event.occurredAt ? new Date(saved.event.occurredAt) : undefined };
+  }
+
+  private async lockEvent(tx: Prisma.TransactionClient, webhookId: string, paymentId: string, event: ProviderWebhookEvent) {
+    const [row] = await tx.$queryRaw<{ processedAt: Date | null }[]>`
+      SELECT "processedAt" FROM "PaymentWebhookEvent" WHERE "id" = ${webhookId} FOR UPDATE`;
+    if (!row) throw new NotFoundException('Missing webhook event');
+    if (row.processedAt) return false;
+    // Expiry claims the order before inventory and payments. Serialize both paths
+    // on that same order before we take a payment lock or touch stock.
+    await tx.$queryRaw`SELECT "id" FROM "Order"
+      WHERE "id" = (SELECT "orderId" FROM "Payment" WHERE "id" = ${paymentId}) FOR UPDATE`;
+    const [current] = await tx.$queryRaw<Payment[]>`
+      SELECT "id", "provider", "status", "providerPaymentId", "providerTransactionId", "providerOrderId" FROM "Payment" WHERE "id" = ${paymentId} FOR UPDATE`;
+    if (!current || current.provider !== event.provider || this.providerCorrelationError(current, event)) {
+      throw new ConflictException('Payment correlation changed during processing');
+    }
+    return true;
   }
 
   private async initializeProvider(
@@ -332,6 +422,9 @@ export class PaymentsService {
     // time. A short stale lease lets a later retry recover after a crashed
     // process without creating concurrent provider sessions.
     const now = new Date();
+    if (latest.provider === PaymentProvider.PAYMOB && (latest.providerInitStartedAt || latest.providerOrderId)) {
+      throw new ConflictException('Paymob initialization requires an inquiry before retry');
+    }
     const staleBefore = new Date(now.getTime() - 90_000);
     const claimed = await this.prisma.payment.updateMany({
       where: {
@@ -340,7 +433,7 @@ export class PaymentsService {
         status: { in: [PaymentStatus.PENDING, PaymentStatus.REQUIRES_ACTION] },
         OR: [
           { providerInitStartedAt: null },
-          { providerInitStartedAt: { lte: staleBefore } },
+          ...(latest.provider === PaymentProvider.PAYMOB ? [] : [{ providerInitStartedAt: { lte: staleBefore } }]),
         ],
       },
       data: {
@@ -365,11 +458,12 @@ export class PaymentsService {
     try {
       result = await adapter.createPayment(providerInput);
     } catch (error) {
-      await this.prisma.payment.update({
-        where: { id: latest.id },
+      await this.prisma.payment.updateMany({
+        where: { id: latest.id, providerInitStartedAt: now, providerPaymentId: null,
+          status: { in: ACTIVE_PAYMENT_STATUSES } },
         data: {
-          providerInitStartedAt: null,
-          failureReason: this.errorMessage(error),
+          providerInitStartedAt: latest.provider === PaymentProvider.PAYMOB ? now : null,
+          failureReason: 'Remote initialization not confirmed',
         },
       });
       if (error instanceof BadRequestException || error instanceof ServiceUnavailableException) {
@@ -379,8 +473,9 @@ export class PaymentsService {
     }
 
     const remainsActive = ACTIVE_PAYMENT_STATUSES.includes(result.status);
-    let updated = await this.prisma.payment.update({
-      where: { id: latest.id },
+    const linked = await this.prisma.payment.updateMany({
+      where: { id: latest.id, providerInitStartedAt: now, providerOrderId: null, providerPaymentId: null,
+        status: { in: ACTIVE_PAYMENT_STATUSES } },
       data: {
         providerPaymentId: result.providerPaymentId,
         providerOrderId: result.providerOrderId,
@@ -396,6 +491,8 @@ export class PaymentsService {
       },
     });
 
+    let updated = await this.prisma.payment.findUniqueOrThrow({ where: { id: latest.id } });
+    if (!linked.count) return this.presentInitialization(updated, true);
     if (
       INITIAL_TERMINAL_PAYMENT_STATUSES.includes(result.status)
     ) {
@@ -461,10 +558,11 @@ export class PaymentsService {
       return { received: true, duplicate: true, status: 'already_processed' };
     }
 
+    if (event.provider !== PaymentProvider.MOCK) event = this.restore(webhook.payload);
     const payment = await this.findPaymentForEvent(event);
     if (!payment) {
-      await this.prisma.paymentWebhookEvent.update({
-        where: { id: webhook.id },
+      await this.prisma.paymentWebhookEvent.updateMany({
+        where: { id: webhook.id, processedAt: null },
         data: { processingError: 'Payment could not be correlated' },
       });
       throw new NotFoundException('Payment could not be correlated');
@@ -496,25 +594,25 @@ export class PaymentsService {
           break;
         case PaymentStatus.REFUNDED:
         case PaymentStatus.PARTIALLY_REFUNDED:
-          await this.applyRefundEvent(payment.id, webhook.id, event);
+          await retryTransaction(() => this.applyRefundEvent(payment.id, webhook.id, event));
           break;
         case PaymentStatus.FAILED:
-          await this.applySimpleEvent(payment.id, webhook.id, event, PaymentStatus.FAILED);
+          await retryTransaction(() => this.applySimpleEvent(payment.id, webhook.id, event, PaymentStatus.FAILED));
           break;
         case PaymentStatus.REQUIRES_ACTION:
         case PaymentStatus.PENDING:
-          await this.applySimpleEvent(payment.id, webhook.id, event, event.status);
+          await retryTransaction(() => this.applySimpleEvent(payment.id, webhook.id, event, event.status));
           break;
         default:
           await this.markWebhookProcessed(webhook.id, payment.id, payment.orderId, 'Unsupported status');
       }
     } catch (error) {
       if (event.status === PaymentStatus.PAID && error instanceof InventoryCommitError) {
-        await this.markPaidForReview(payment.id, webhook.id, event, error.message);
+        await retryTransaction(() => this.markPaidForReview(payment.id, webhook.id, event, error.message));
       } else {
-        await this.prisma.paymentWebhookEvent.update({
-          where: { id: webhook.id },
-          data: { processingError: this.errorMessage(error) },
+        await this.prisma.paymentWebhookEvent.updateMany({
+          where: { id: webhook.id, processedAt: null },
+          data: { processingError: 'Event application failed' },
         });
         throw error;
       }
@@ -536,6 +634,7 @@ export class PaymentsService {
   ): Promise<void> {
     await this.prisma.$transaction(
       async (tx) => {
+        if (!await this.lockEvent(tx, webhookId, paymentId, event)) return;
         const payment = await tx.payment.findUnique({
           where: { id: paymentId },
           include: {
@@ -550,6 +649,31 @@ export class PaymentsService {
         if (!payment) throw new NotFoundException('Payment not found');
 
         const now = event.occurredAt ?? new Date();
+        if (REFUNDED_PAYMENT_STATUSES.includes(payment.status)) {
+          await tx.paymentWebhookEvent.update({
+            where: { id: webhookId },
+            data: {
+              paymentId: payment.id,
+              orderId: payment.orderId,
+              processedAt: new Date(),
+              processingError: 'Ignored stale success after refund state',
+            },
+          });
+          return;
+        }
+
+        if (payment.status === PaymentStatus.PAID && (payment.order.inventoryCommittedAt || payment.order.status === OrderStatus.PAYMENT_REVIEW)) {
+          await tx.paymentWebhookEvent.update({
+            where: { id: webhookId },
+            data: {
+              paymentId: payment.id,
+              orderId: payment.orderId,
+              processedAt: new Date(),
+            },
+          });
+          return;
+        }
+
         // The expiry decision is made at processing time, even if maintenance
         // has not claimed this order yet. A late capture requires review.
         const observedAt = new Date();
@@ -585,31 +709,6 @@ export class PaymentsService {
               orderId: payment.orderId,
               processedAt: new Date(),
               processingError: validationError,
-            },
-          });
-          return;
-        }
-
-        if (REFUNDED_PAYMENT_STATUSES.includes(payment.status)) {
-          await tx.paymentWebhookEvent.update({
-            where: { id: webhookId },
-            data: {
-              paymentId: payment.id,
-              orderId: payment.orderId,
-              processedAt: new Date(),
-              processingError: 'Ignored stale success after refund state',
-            },
-          });
-          return;
-        }
-
-        if (payment.status === PaymentStatus.PAID && payment.order.inventoryCommittedAt) {
-          await tx.paymentWebhookEvent.update({
-            where: { id: webhookId },
-            data: {
-              paymentId: payment.id,
-              orderId: payment.orderId,
-              processedAt: new Date(),
             },
           });
           return;
@@ -738,6 +837,7 @@ export class PaymentsService {
   ): Promise<void> {
     await this.prisma.$transaction(
       async (tx) => {
+        if (!await this.lockEvent(tx, webhookId, paymentId, event)) return;
         const payment = await tx.payment.findUnique({
           where: { id: paymentId },
           include: { order: true },
@@ -777,6 +877,7 @@ export class PaymentsService {
   ) {
     await this.prisma.$transaction(
       async (tx) => {
+        if (!await this.lockEvent(tx, webhookId, paymentId, event)) return;
         const payment = await tx.payment.findUnique({
           where: { id: paymentId },
           include: { order: { include: { items: true, payments: true } } },
@@ -865,6 +966,7 @@ export class PaymentsService {
   ) {
     await this.prisma.$transaction(
       async (tx) => {
+        if (!await this.lockEvent(tx, webhookId, paymentId, event)) return;
         const payment = await tx.payment.findUnique({
           where: { id: paymentId },
           include: { order: { include: { items: true } } },
@@ -1002,12 +1104,13 @@ export class PaymentsService {
     nextStatus: PaymentStatus,
   ) {
     await this.prisma.$transaction(async (tx) => {
+      if (!await this.lockEvent(tx, webhookId, paymentId, event)) return;
       const payment = await tx.payment.findUnique({ where: { id: paymentId } });
       if (!payment) throw new NotFoundException('Payment not found');
       const terminal = [...PAID_PAYMENT_STATUSES, PaymentStatus.CANCELLED].includes(payment.status);
       const now = event.occurredAt ?? new Date();
 
-      if (!terminal) {
+      if (!terminal && payment.status !== PaymentStatus.FAILED) {
         const remainsActive = ACTIVE_PAYMENT_STATUSES.includes(nextStatus);
         await tx.payment.update({
           where: { id: payment.id },
@@ -1068,7 +1171,8 @@ export class PaymentsService {
           provider: event.provider,
           externalEventId: event.externalEventId,
           eventType: event.eventType,
-          payload: payload as Prisma.InputJsonValue,
+          payload: event.provider === PaymentProvider.MOCK ? payload as Prisma.InputJsonValue
+            : JSON.parse(JSON.stringify({ version: 1, event: { ...event, failureReason: undefined } })),
         },
       });
     } catch (error) {
@@ -1087,6 +1191,7 @@ export class PaymentsService {
   }
 
   private async findPaymentForEvent(event: ProviderWebhookEvent): Promise<Payment | null> {
+    if (event.provider === PaymentProvider.STRIPE && !event.providerPaymentId) return null;
     if (event.localPaymentId) {
       const byLocalId = await this.prisma.payment.findFirst({
         where: { id: event.localPaymentId, provider: event.provider },
@@ -1100,17 +1205,18 @@ export class PaymentsService {
           providerPaymentId: event.providerPaymentId,
         },
       });
-      if (byPayment) return byPayment;
+      if (byPayment || event.provider === PaymentProvider.STRIPE) return byPayment;
     }
     if (event.providerOrderId) {
-      const byOrder = await this.prisma.payment.findFirst({
+      const matches = await this.prisma.payment.findMany({
+        take: 2,
         where: {
           provider: event.provider,
           providerOrderId: event.providerOrderId,
         },
         orderBy: { createdAt: 'desc' },
       });
-      if (byOrder) return byOrder;
+      return matches.length === 1 ? matches[0] : null;
     }
     if (event.providerTransactionId) {
       return this.prisma.payment.findFirst({
@@ -1143,6 +1249,7 @@ export class PaymentsService {
       }
     }
     if (
+      !(payment.status === PaymentStatus.FAILED && event.status === PaymentStatus.PAID && event.provider !== PaymentProvider.MOCK) &&
       event.providerTransactionId &&
       payment.providerTransactionId &&
       event.providerTransactionId !== payment.providerTransactionId
@@ -1158,8 +1265,8 @@ export class PaymentsService {
     orderId: string,
     processingError?: string,
   ) {
-    await this.prisma.paymentWebhookEvent.update({
-      where: { id: webhookId },
+    await this.prisma.paymentWebhookEvent.updateMany({
+      where: { id: webhookId, processedAt: null },
       data: {
         paymentId,
         orderId,
@@ -1182,6 +1289,9 @@ export class PaymentsService {
   }
 
   private providerAmountMismatch(payment: Payment, event: ProviderWebhookEvent): string | null {
+    if (!event.currency || event.amountMinor === undefined || !Number.isSafeInteger(event.amountMinor) || event.amountMinor < 0) {
+      return 'Provider amount or currency missing or invalid';
+    }
     if (event.currency && event.currency.toUpperCase() !== payment.currency.toUpperCase()) {
       return `Provider currency mismatch: expected ${payment.currency}, received ${event.currency}`;
     }
