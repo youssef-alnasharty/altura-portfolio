@@ -152,3 +152,23 @@ Read the block summaries on stderr and the JSON sample arrays from stdout. Compa
 
 - Verified 10 orders and zero oversold units per 100 concurrent requests for 10 units across six PostgreSQL test runs.
 - Reduced local catalog API p95 from 129 ms to 21 ms on 1,000 synthetic products by filtering stock before loading page details.
+
+## Payment recovery under test
+
+[Implementation and fixture tests](https://github.com/youssef-alnasharty/altura-portfolio/commit/a9a8466499f7e253fef42421ccb59468be46cd4c) · [Operator guide](../backend/docs/PAYMENTS_API.md#operator-procedure)
+
+Run the clean backend setup above, build the API and run `npm run qa:checkout` with ports 4611 and 4612 free. The [provider suite](../scripts/verify-provider-events.cjs) starts two extra loopback NestJS processes against disposable PostgreSQL 17.12. A test-only preload replaces outbound fetch with generated responses. No sandbox API keys are needed. These tests exercise the application, including signature handling and database transactions. They cannot prove that either external provider accepts the integration.
+
+Two consecutive local runs on Node 24.24.0 after aligning the expiry and event lock order passed the following checks for each adapter.
+
+- Twelve concurrent signed deliveries of the same successful callback produced one stored event and one stock deduction. Reconciliation and a subsequent failure did not repeat or reverse the sale.
+- Six orders entered review with released reservations and zero purchase movements. Cases covered missing amount, missing currency, wrong amount, wrong currency, expiry before cleanup and expiry after cleanup.
+- Invalid signatures returned 401 without storing a receipt. A failed insert returned 500. A separate failure during processing left one unprocessed receipt and the stock reserved. Admin replay restored the sale once and reduced the unprocessed count from one to zero. Repeating replay had no further effect.
+- A lost creation response recovered through the same Stripe idempotency key or a Paymob reference inquiry. A second inquiry was idempotent. Anonymous and customer access to reconciliation returned 401 and 403.
+- Separate frontend check with the sandbox flag enabled returned HTTP 303 to order history for a fabricated successful return. It did not treat the return as proof of payment.
+
+Suggested wording for local evidence only
+
+> Tested Stripe and Paymob webhook handling against PostgreSQL with signed fixtures, verifying one inventory deduction per 12 concurrent duplicate deliveries.
+
+Keep any standalone provider account test separate from ALTURA checkout. A complete external claim needs an order, provider transaction, verified callback or inquiry, matching amount and currency, and a checked inventory movement in the isolated deployment.

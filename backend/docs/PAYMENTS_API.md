@@ -8,7 +8,7 @@ Phase 6 turns the Phase 5 pending-order reservation into a payment-aware order l
 - The browser never decides the charged amount.
 - A payment attempt has its own idempotency key.
 - Only one active payment attempt per order may exist at a time.
-- Remote provider initialization is protected by a short recoverable initialization lease.
+- Stripe retries use a stable provider key. An ambiguous Paymob creation blocks new sessions until inquiry.
 - Provider callbacks are the source of truth for final payment state.
 - Every provider callback is authenticated before it can mutate an order.
 - Webhook events are stored with a provider/external-event unique key before processing.
@@ -87,7 +87,7 @@ Provider-specific modes:
 
 ## Mock payment flow
 
-Mock payment is for local development only and is rejected in production.
+Mock completion is available locally and in the isolated public portfolio profile.
 
 Initialize the payment, then:
 
@@ -143,7 +143,7 @@ PAYMOB_PUBLIC_KEY=
 PAYMOB_HMAC_SECRET=
 PAYMOB_PAYMENT_METHOD_IDS=123456
 PAYMOB_NOTIFICATION_URL=https://your-public-host/api/v1/payments/webhooks/paymob
-PAYMOB_REDIRECTION_URL=https://your-frontend/payment-result
+PAYMOB_REDIRECTION_URL=https://your-frontend/payment-return
 ```
 
 Initialization calls:
@@ -219,3 +219,23 @@ as a unique key. Re-delivery of the same provider event is safe and returns `alr
 - successful payment whose reserved inventory cannot be atomically committed
 
 The system intentionally prefers a visible review state over silently losing money or overselling stock.
+
+## Isolated sandbox profile
+
+Keep the public portfolio on mock. Use a separate database, separate HTTPS host and synthetic customers. Build with `NEXT_PUBLIC_PAYMENT_SANDBOX=true` and `NEXT_PUBLIC_PORTFOLIO_DEMO=false`. Sign in as a customer. Select one payment mode on the API. The sandbox component loads Stripe Elements only after initialization or opens Egyptian Paymob Unified Checkout. Keep all credentials in private environment settings. Never log request bodies, redirect query strings, client secrets or callback signatures.
+
+- Stripe requires test publishable and secret keys and the signing secret of the dedicated endpoint. Register only the four events above. Configure [PaymentIntent retrieval](https://docs.stripe.com/api/payment_intents/retrieve) access for missing callbacks. [Webhook delivery](https://docs.stripe.com/webhooks) uses the exact raw body.
+- Paymob requires Egyptian test keys and test integration IDs. Supply a private `PAYMOB_API_KEY` for [order inquiry](https://developers.paymob.com/paymob-docs/developers/transaction-inquiry-apis/transaction-inquiry/by-order-id-or-reference). The server authenticates separately for inquiry. Verify the order identifier and integration against the account. The [transaction callback](https://developers.paymob.com/paymob-docs/developers/webhook-callbacks-and-hmac/transaction-callbacks) uses the signed transaction and order identifiers. A merchant reference alone never authenticates a callback.
+- Set the redirect to `/payment-return`. It discards query parameters and redirects to order history. Only server events can confirm an order. Redact queries at the hosting layer too. Avoid saving real customer data.
+
+## Operator procedure
+
+Use an administrator bearer token on an isolated provider API. The mock profile blocks these operations.
+
+1. GET `/api/v1/payments/maintenance/attention` returns counts and up to 25 oldest rows per list. Inspect pending attempts, unprocessed events and orders in review. These lists can overlap. Review age uses the earliest recorded processing issue or the last order update when unavailable.
+2. POST `/api/v1/payments/maintenance/{paymentId}/reconcile` for one identified payment. Stripe reads the stored intent. Paymob looks up the stored order or, after a lost response, the exact merchant reference. If no trustworthy result is available, leave the attempt pending and inspect the provider dashboard. Do not start a second payment blindly.
+3. POST `/api/v1/payments/maintenance/events/{eventId}/replay` for an interrupted verified receipt. Legacy raw payloads cannot be replayed through this command. Use inquiry instead. Verify the counts again and compare the order, payment and inventory movement. A processed event with a review reason needs investigation, not automatic fulfillment.
+
+The receipt stores a versioned normalized event without card data or checkout secrets. Event creation and business processing commit separately. A storage or processing failure returns a non-success response. The transaction locks the event, checks completion, then locks the order and payment before changing inventory. Expiry also claims the order first. A captured payment may coexist with an order in review. Fulfillment must check order state and inventory commitment. No automatic refund or background polling runs here.
+
+Rollback by disabling the isolated sandbox profile and reverting the PR together. Preserve outstanding payment records, stop new attempts and reconcile in-flight sessions before retiring callbacks. This change needs no schema migration.
