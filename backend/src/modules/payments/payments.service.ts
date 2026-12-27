@@ -552,6 +552,8 @@ export class PaymentsService {
     };
   }
 
+  // Provider timestamps are receipt metadata. Record each local state change
+  // on the server clock after locking, including after a retry or an admin replay.
   private async processWebhookEvent(event: ProviderWebhookEvent, payload: unknown) {
     const webhook = await this.createOrLoadWebhook(event, payload);
     if (webhook.processedAt) {
@@ -648,7 +650,6 @@ export class PaymentsService {
         });
         if (!payment) throw new NotFoundException('Payment not found');
 
-        const now = event.occurredAt ?? new Date();
         if (REFUNDED_PAYMENT_STATUSES.includes(payment.status)) {
           await tx.paymentWebhookEvent.update({
             where: { id: webhookId },
@@ -676,10 +677,10 @@ export class PaymentsService {
 
         // The expiry decision is made at processing time, even if maintenance
         // has not claimed this order yet. A late capture requires review.
-        const observedAt = new Date();
+        const now = new Date();
         const expired = payment.order.status === OrderStatus.PENDING &&
           !payment.order.inventoryCommittedAt && !payment.order.inventoryReleasedAt &&
-          payment.order.reservationExpiresAt && payment.order.reservationExpiresAt <= observedAt;
+          payment.order.reservationExpiresAt && payment.order.reservationExpiresAt <= now;
         const validationError = expired ? 'Payment received after reservation expiry'
           : this.providerAmountMismatch(payment, event);
         if (validationError) {
@@ -698,7 +699,7 @@ export class PaymentsService {
             data: {
               status: OrderStatus.PAYMENT_REVIEW,
               reservationExpiresAt: null,
-              ...(release ? { inventoryReleasedAt: observedAt } : {}),
+              ...(release ? { inventoryReleasedAt: now } : {}),
               internalNote: this.appendNote(payment.order.internalNote, validationError),
             },
           });
@@ -843,7 +844,7 @@ export class PaymentsService {
           include: { order: true },
         });
         if (!payment) throw new NotFoundException('Payment not found');
-        const now = event.occurredAt ?? new Date();
+        const now = new Date();
         await tx.payment.update({
           where: { id: payment.id },
           data: this.paidPaymentData(event, now),
@@ -883,7 +884,7 @@ export class PaymentsService {
           include: { order: { include: { items: true, payments: true } } },
         });
         if (!payment) throw new NotFoundException('Payment not found');
-        const now = event.occurredAt ?? new Date();
+        const now = new Date();
 
         if (
           PAID_PAYMENT_STATUSES.includes(payment.status)
@@ -972,7 +973,7 @@ export class PaymentsService {
           include: { order: { include: { items: true } } },
         });
         if (!payment) throw new NotFoundException('Payment not found');
-        const now = event.occurredAt ?? new Date();
+        const now = new Date();
         const refundedAmount =
           event.refundedAmountMinor === undefined
             ? null
@@ -1108,7 +1109,7 @@ export class PaymentsService {
       const payment = await tx.payment.findUnique({ where: { id: paymentId } });
       if (!payment) throw new NotFoundException('Payment not found');
       const terminal = [...PAID_PAYMENT_STATUSES, PaymentStatus.CANCELLED].includes(payment.status);
-      const now = event.occurredAt ?? new Date();
+      const now = new Date();
 
       if (!terminal && payment.status !== PaymentStatus.FAILED) {
         const remainsActive = ACTIVE_PAYMENT_STATUSES.includes(nextStatus);

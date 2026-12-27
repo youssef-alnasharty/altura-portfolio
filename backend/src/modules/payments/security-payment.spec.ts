@@ -71,6 +71,21 @@ function paymobHmac(payload: ReturnType<typeof paymobFixture>): string {
 describe('Paymob callback integrity', () => {
   const provider = new PaymobPaymentProvider(new ConfigService({ PAYMOB_HMAC_SECRET: paymobSecret }));
 
+  it.each([
+    ['2026-12-27T22:53:55.874000', undefined],
+    ['2026-12-27T22:53:55.874000+02:00', '2026-12-27T20:53:55.874Z'],
+    ['2026-12-27T20:53:55.874Z', '2026-12-27T20:53:55.874Z'],
+    ['invalidZ', undefined],
+  ])('verifies the original signed timestamp and only interprets an explicit zone (%s)', (value, expected) => {
+    const payload = paymobFixture({ created_at: value });
+    const signature = paymobHmac(payload);
+    const { event } = provider.parseTransactionWebhook(payload, signature);
+    expect(event.status).toBe(PaymentStatus.PAID);
+    expect(event.occurredAt?.toISOString()).toBe(expected);
+    const changed = paymobFixture({ created_at: '2026-12-27T19:00:00Z' });
+    expect(() => provider.parseTransactionWebhook(changed, signature)).toThrow('Invalid Paymob HMAC');
+  });
+
   it('accepts a valid signed callback and treats merchant reference/refund amount as non-authoritative', () => {
     const payload = paymobFixture();
     const parsed = provider.parseTransactionWebhook(payload, paymobHmac(payload));

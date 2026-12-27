@@ -45,7 +45,7 @@ module.exports = async function verifyProviders({
         path.join(__dirname, 'payment-fixtures.cjs'),
         path.join(__dirname, '../backend/dist/src/main.js'),
       ],
-      { cwd: tmp, env: { ...env, ...cfg, PORT: port, PAYMENT_MODE: mode }, stdio: 'ignore' },
+      { cwd: tmp, env: { ...env, ...cfg, TZ: 'UTC', PORT: port, PAYMENT_MODE: mode }, stdio: 'ignore' },
     );
     const send = async (route, data, headers = {}) => {
       const target = route.startsWith('payments/webhooks/')
@@ -137,7 +137,8 @@ module.exports = async function verifyProviders({
           }
           const obj = {
             amount_cents: minor,
-            created_at: '2026-12-26T14:00:00Z',
+            // A provider creation time can look hours ahead of the server clock.
+            created_at: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString().replace(/Z$/, ''),
             currency,
             error_occured: kind === 'failed',
             has_parent_transaction: false,
@@ -235,18 +236,29 @@ module.exports = async function verifyProviders({
         const challenge = await scenario();
         const paymentId = challenge.p.id;
         const orderId = challenge.order.id;
+        const beforePending = Date.now();
         const pending = await challenge.notify('pending');
         assert.equal(pending.code, 201);
+        const active = await db.payment.findUniqueOrThrow({ where: { id: paymentId } });
+        assert.ok(active.lastWebhookAt >= beforePending && active.lastWebhookAt <= Date.now(),
+          'Pending must be recorded on the server clock');
         assert.equal((await challenge.notify('pending')).body.duplicate, true);
         assert.equal((await db.payment.findUniqueOrThrow({ where: { id: paymentId } })).status, 'REQUIRES_ACTION');
         assert.equal((await db.order.findUniqueOrThrow({ where: { id: orderId } })).status, 'PENDING');
         assert.deepEqual(await stock(challenge.id), [1, 1]);
         assert.equal(await db.inventoryMovement.count({ where: { referenceId: orderId } }), 0);
+        const beforeSuccess = Date.now();
         assert.equal((await challenge.notify()).code, 201);
+        const afterSuccess = Date.now();
         assert.equal((await challenge.notify('pending')).body.duplicate, true);
         assert.equal(await db.paymentWebhookEvent.count({ where: { paymentId } }), 2);
-        assert.equal((await db.payment.findUniqueOrThrow({ where: { id: paymentId } })).status, 'PAID');
+        const settled = await db.payment.findUniqueOrThrow({ where: { id: paymentId }, include: { order: true } });
+        assert.equal(settled.status, 'PAID');
+        for (const time of [settled.paidAt, settled.lastWebhookAt, settled.order.inventoryCommittedAt]) {
+          assert.ok(time >= beforeSuccess && time <= afterSuccess, 'Local confirmation timestamp outside processing window');
+        }
         await challenge.verify();
+        console.log('PASS paymob server-clock timestamps despite offset-free provider time');
         console.log('PASS paymob signed pending replay, final success and stale pending delivery');
       }
       const race = await scenario();
@@ -318,10 +330,24 @@ module.exports = async function verifyProviders({
       const stats = (await health()).body;
       assert.equal(stats.unprocessed, 1);
       assert.equal(stats.reviews, 6);
+      if (!stripe) {
+        // Simulate a receipt normalized by an older deployment before a crash.
+        const where = { id: stats.events[0].id };
+        const { payload } = await db.paymentWebhookEvent.findUniqueOrThrow({ where });
+        payload.event.occurredAt = new Date(Date.now() + 7200000).toISOString();
+        await db.paymentWebhookEvent.update({ where, data: { payload } });
+      }
       const replay = 'payments/maintenance/events/' + stats.events[0].id + '/replay';
+      const replayStarted = Date.now();
       assert.equal((await send(replay, {}, admin)).code, 201);
+      const replayEnded = Date.now();
       assert.equal((await send(replay, {}, admin)).body.duplicate, true);
       await interrupted.verify();
+      if (!stripe) {
+        const { paidAt } = await db.payment.findUniqueOrThrow({ where: { id: interrupted.p.id } });
+        assert.ok(paidAt >= replayStarted && paidAt <= replayEnded, 'Replay must use the processing clock');
+        console.log('PASS Paymob replay ignores an old receipt with a future timestamp');
+      }
       assert.equal((await health()).body.unprocessed, 0);
       console.log(
         'PASS',

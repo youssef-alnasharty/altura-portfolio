@@ -1,5 +1,7 @@
 # Checkout and storefront evidence
 
+[Stripe and Paymob sandbox results](#stripe-and-paymob-sandbox-results) · [PostgreSQL concurrency tests](#what-the-evidence-supports) · [Payment recovery tests](#payment-recovery-under-test)
+
 **Initial checkout implementation** [c3139b3](https://github.com/youssef-alnasharty/altura-portfolio/commit/c3139b38914324fc6900421e7f1fa1a774887373) on 26 December 2026. [Pull request and checks](https://github.com/youssef-alnasharty/altura-portfolio/pull/2). The workflow was added in [6d4522a](https://github.com/youssef-alnasharty/altura-portfolio/commit/6d4522a68664a0f9997e0dd796377b5c231b60c8).
 
 ## What the evidence supports
@@ -14,7 +16,7 @@
 | Expired stock is released once | `npm run qa:checkout` | Two concurrent maintenance calls released one hold in total. Late mock success before, after and racing release went to review with no stock movement. |
 | Customer and admin access are separated | Both suites | Non-owners could not read account orders. Guest tracking rejected an account order. Portfolio admin writes were denied. |
 | Browser checkout completes against PostgreSQL | `npm run qa:portfolio` | Customer sign-in, checkout, confirmation, history, admin browsing, restart and cleanup passed with simulated payment. |
-| Unit and in-memory checks | `npm --prefix backend test -- --runInBand` | 319 passing Jest tests in 40 suites. Real database checks are counted separately. |
+| Unit and in-memory checks | `npm --prefix backend test -- --runInBand` | Initially 319 passing Jest tests in 40 suites. With the payment timestamp regression tests, 328 passed locally in 42 suites. Real database checks are counted separately. |
 
 ## Method and limits
 
@@ -62,7 +64,7 @@ npx --no-install playwright install chromium
 npm run qa:portfolio
 ```
 
-The API checks generate local secrets and use a private empty cluster. The browser checks use a separate production-profile fixture with the mock provider. The phase does not certify all historical Playwright specs, payment providers, reconciliation or production capacity. No official Stripe or Paymob sandbox transaction has been verified.
+The API checks generate local secrets and use a private empty cluster. The browser checks use a separate production-profile fixture with the mock provider. These local checks cover the listed scenarios only. External provider results are recorded separately below.
 
 ## Decisions worth explaining
 
@@ -178,3 +180,29 @@ Keep any standalone provider account test separate from ALTURA checkout. A compl
 The provider suite also creates a customer order for EGP 94 (82 plus 12 shipping) per adapter. Anonymous access and an unrelated administrator identity both receive 404 at payment initialization. The customer can retry with the same key. A callback and an admin inquiry run concurrently. Both must return 201, and the database must show a confirmed order, one purchase movement and no remaining reservation. A paid retry must omit the checkout secret.
 
 The Stripe success fixture uses the amount, currency and status observed in an independent sandbox test. Identifiers and signing material are local. Six negative checks cover a live flag, absent flag, null flag, string flag and timestamps ten minutes behind or ahead. All must return 401 without recording a receipt or consuming the reservation. This is a local contract test. No Stripe endpoint delivers events to this suite.
+
+## Stripe and Paymob sandbox results
+
+On 27 December 2026, three ALTURA orders completed through official test environments. Each order contained one EGP 82 item and EGP 12 shipping. The public demo kept its mock payment flow. All customers and inventory in these checks were synthetic.
+
+| Test | External evidence | PostgreSQL after processing |
+| --- | --- | --- |
+| Stripe guest checkout via NestJS | The test PaymentIntent succeeded for EGP 94. Its metadata matched the order and payment. | One processed `payment_intent.succeeded` receipt. Stock went from 3 to 2. |
+| [Stripe Elements in Chromium](https://github.com/youssef-alnasharty/altura-portfolio/blob/900771dafb4daf789684fd4dba6484d11a56a531/scripts/verify-stripe-elements.cjs) at 390 × 844 | The hosted card field accepted the test payment. The browser found the order in account history. | One processed `payment_intent.succeeded` receipt. Stock went from 2 to 1. |
+| [Egyptian Paymob checkout](https://github.com/youssef-alnasharty/altura-portfolio/blob/308a13a19dc2139297ec9a39c66ad5d94e8fa6bf/scripts/verify-stripe-elements.cjs) at 390 × 844 | The browser completed the Mastercard 3-D Secure emulator once. Paymob showed Success. The provider order and transaction IDs matched the stored payment. | One processed `TRANSACTION` receipt for 9,400 minor units in EGP. Stock went from 1 to 0. |
+
+Each successful payment was `PAID` with a `CONFIRMED` order, one verified receipt without a processing error and one purchase movement of −1. The final reserved quantity was zero. Two earlier Paymob attempts expired locally and had no sales. The first stopped before submission. The second still showed Pending in Paymob at review time. Expiring a local reservation does not cancel a provider transaction.
+
+### What the Paymob test caught
+
+The original test clicked Pay and waited for a redirect. It could miss the issuer's challenge in a frame or a separate window. The [test observer](../scripts/paymob-challenge.cjs) handles the recognized sandbox emulator once and checks the browser return separately from the server result. The payment callback returned HTTP 201 at 20:54:17 UTC. The browser returned at 20:54:24 UTC. The application had already processed the verified callback before that redirect.
+
+For a negative control, a local browser test combined a success-looking redirect with an invalid signature. The API returned 401, stored no receipt and left the order pending. The [automated checks](https://github.com/youssef-alnasharty/altura-portfolio/actions/runs/52168978493) also cover repeated and out-of-order signed Paymob events. CI uses fixtures. External tests require an [isolated sandbox](../backend/docs/PAYMENTS_API.md#egyptian-paymob-sandbox-and-3-d-secure), available test inventory and a separately approved purchase.
+
+The external run also exposed a clock error. The stored Paymob payment and inventory timestamps were 7,179 seconds ahead of receipt processing. A local test reproduced the error by sending a signed timestamp without a time zone to a UTC server. The fix uses server time for local changes and preserves only unambiguous provider instants as event metadata. PostgreSQL checks passed for pending, success and replay of an older receipt with a future timestamp. The original sandbox records were left intact. The clock fix was tested with local fixtures, without another external purchase.
+
+These observations cover test payments only. Production settlement, live refunds and Paymob's external inquiry API remain unverified. Three completed orders do not establish a success rate.
+
+Suggested CV wording
+
+> Integrated Stripe and Paymob sandbox checkouts and verified signed webhooks and a single inventory deduction for each of three paid orders.

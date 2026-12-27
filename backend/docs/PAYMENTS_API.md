@@ -238,6 +238,8 @@ Use an administrator bearer token on an isolated provider API. The mock profile 
 
 The receipt stores a versioned normalized event without card data or checkout secrets. Event creation and business processing commit separately. A storage or processing failure returns a non-success response. The transaction locks the event, checks completion, then locks the order and payment before changing inventory. Expiry also claims the order first. A captured payment may coexist with an order in review. Fulfillment must check order state and inventory commitment. No automatic refund or background polling runs here.
 
+Local payment and inventory timestamps record when ALTURA applied the change under lock. This also holds for inquiries and replay. Use the receipt's `createdAt` and `processedAt` to trace delivery and processing. A provider's `occurredAt` describes its own event. Paymob's signed `created_at` can lack a time zone, so the adapter verifies the original value and omits ambiguous timestamps from normalized metadata. A customer's return or a provider clock cannot extend a reservation.
+
 Rollback by disabling the isolated sandbox profile and reverting the PR together. Preserve outstanding payment records, stop new attempts and reconcile in-flight sessions before retiring callbacks. This change needs no schema migration.
 
 ## Private API with a dedicated Stripe callback port

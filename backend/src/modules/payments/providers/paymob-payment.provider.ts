@@ -26,6 +26,16 @@ interface PaymobIntentionResponse {
 
 type JsonObject = Record<string, unknown>;
 
+// Paymob can sign a wall-clock value with no UTC offset. Keep the original bytes
+// for HMAC verification and only record a provider instant if its zone is known.
+function providerInstant(value: unknown): Date | undefined {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(value)) {
+    return undefined;
+  }
+  const instant = new Date(value);
+  return Number.isFinite(instant.getTime()) ? instant : undefined;
+}
+
 @Injectable()
 export class PaymobPaymentProvider implements PaymentProviderAdapter {
   readonly provider = PaymentProvider.PAYMOB;
@@ -224,7 +234,7 @@ export class PaymobPaymentProvider implements PaymentProviderAdapter {
         amountMinor,
         currency,
         failureReason: success ? undefined : this.paymobFailureReason(obj),
-        occurredAt: typeof obj.created_at === 'string' ? new Date(obj.created_at) : undefined,
+        occurredAt: providerInstant(obj.created_at),
     };
   }
 
