@@ -247,3 +247,9 @@ For an isolated deployment only, set STRIPE_CALLBACK_LISTENER=true with database
 Only POST /api/v1/payments/webhooks/stripe is dispatched. While the payment mode is mock this path returns 503. Register the endpoint only when the provider can be configured. With Stripe enabled, unsigned requests return 401. The listener rejects compressed or non-JSON requests and forwards the original bytes to Nest for signature verification. The listener does not provide storefront access. Remove the domain before retiring the listener.
 
 Run npm run qa:checkout with 4100, 4611 and 4612 free. Signed Stripe fixtures go through the secondary port. The tests use a disposable cluster even though the database name matches the sandbox.
+
+## Optional Stripe Elements browser check
+
+The isolated Railway sandbox can run deploy/Dockerfile.elements as a private one-shot service with no domain or automatic restarts. This is an external test that creates a synthetic customer, order and Stripe test payment. Run only with explicit approval for one purchase and the sandbox fixture (sandbox-tee-m at EGP 82 plus EGP 12 shipping). Do not attach API keys to the runner. Set ELEMENTS_TEST_RUN to a unique 16-character lowercase hex run identifier. Reusing the identifier stops at registration.
+
+Next.js listens on loopback. Playwright registers and prepares the cart through the API, fills checkout at 390 × 844, verifies the quote and test key, and submits a Stripe test Visa inside the hosted field. Only stage and outcome are available on the private /result path for ten minutes. If a run stops after initialization, inspect the order and the Stripe intent before considering further action. Never retry a payment automatically. Confirm the webhook and inventory movement independently in the isolated database.
