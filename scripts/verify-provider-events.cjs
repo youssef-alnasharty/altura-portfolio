@@ -23,6 +23,7 @@ module.exports = async function verifyProviders({
     const secret = key();
     const cfg = stripe
       ? {
+          STRIPE_CALLBACK_LISTENER: 'true',
           STRIPE_SECRET_KEY: 'sk_test_' + key(),
           STRIPE_PUBLISHABLE_KEY: 'pk_test_' + key(),
           STRIPE_WEBHOOK_SECRET: secret,
@@ -46,7 +47,10 @@ module.exports = async function verifyProviders({
       { cwd: tmp, env: { ...env, ...cfg, PORT: port, PAYMENT_MODE: mode }, stdio: 'ignore' },
     );
     const send = async (route, data, headers = {}) => {
-      const r = await fetch(base + route, {
+      const target = stripe && route === 'payments/webhooks/stripe'
+        ? 'http://127.0.0.1:4100/api/v1/'
+        : base;
+      const r = await fetch(target + route, {
         method: data ? 'POST' : 'GET',
         headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify(data),

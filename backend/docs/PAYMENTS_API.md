@@ -239,3 +239,11 @@ Use an administrator bearer token on an isolated provider API. The mock profile 
 The receipt stores a versioned normalized event without card data or checkout secrets. Event creation and business processing commit separately. A storage or processing failure returns a non-success response. The transaction locks the event, checks completion, then locks the order and payment before changing inventory. Expiry also claims the order first. A captured payment may coexist with an order in review. Fulfillment must check order state and inventory commitment. No automatic refund or background polling runs here.
 
 Rollback by disabling the isolated sandbox profile and reverting the PR together. Preserve outstanding payment records, stop new attempts and reconcile in-flight sessions before retiring callbacks. This change needs no schema migration.
+
+## Private API with a dedicated Stripe callback port
+
+For an isolated deployment only, set STRIPE_CALLBACK_LISTENER=true with database altura_sandbox and the default API prefix. Keep the application port (4000) private, including its health check. Map the public HTTPS callback domain exclusively to port 4100. Never route that domain to the application port.
+
+Only POST /api/v1/payments/webhooks/stripe is dispatched. While the payment mode is mock this path returns 503. Register the endpoint only when the provider can be configured. With Stripe enabled, unsigned requests return 401. The listener rejects compressed or non-JSON requests and forwards the original bytes to Nest for signature verification. The listener does not provide storefront access. Remove the domain before retiring the listener.
+
+Run npm run qa:checkout with 4100, 4611 and 4612 free. Signed Stripe fixtures go through the secondary port. The tests use a disposable cluster even though the database name matches the sandbox.

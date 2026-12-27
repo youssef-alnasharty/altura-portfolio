@@ -22,7 +22,7 @@ async function main() {
   const pw = path.join(tmp, 'pw');
   const password = secret();
   fs.writeFileSync(pw, password, { mode: 0o600 });
-  const url = 'postgresql://qa:' + password + '@127.0.0.1:' + pgPort + '/postgres?connection_limit=12';
+  const url = 'postgresql://qa:' + password + '@127.0.0.1:' + pgPort + '/altura_sandbox?connection_limit=12';
   const env = {
     PATH: process.env.PATH,
     HOME: tmp,
@@ -78,6 +78,12 @@ async function main() {
         (benchmark ? ' -c log_min_duration_statement=0' : ''),
     );
     started = true;
+    const cluster = new PrismaClient({ datasources: { db: { url: url.replace('/altura_sandbox?', '/postgres?') } } });
+    try {
+      await cluster.$executeRawUnsafe('CREATE DATABASE altura_sandbox');
+    } finally {
+      await cluster.$disconnect();
+    }
     run(process.execPath, ['node_modules/prisma/build/index.js', 'migrate', 'deploy']);
     run(process.execPath, ['dist/prisma/seed.js']);
     // No project .env loading by the API.
