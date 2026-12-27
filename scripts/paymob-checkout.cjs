@@ -90,7 +90,7 @@ async function submitCard(page, stage, valid) {
         if (await option.isVisible()) { await option.click(); choseCard = true; stage('card-selected'); }
       }
     }
-    if (!['number','expiry','cvv'].every(key => filled.has(key))) continue;
+    if (!['number','expiry','cvv','name'].every(key => filled.has(key))) continue;
     assert.ok(isCheckout(new URL(page.url())));
     for (const frame of page.frames().filter(trusted)) {
       const pay = frame.locator('button:visible,[role=button]:visible').filter({hasText:/^\s*(pay\b|pay now|confirm payment|ادفع)/i}).first();
