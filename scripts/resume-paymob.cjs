@@ -32,6 +32,24 @@ async function main() {
     await page.waitForLoadState('domcontentloaded');
     if (!isCheckout(new URL(page.url()))) { stage('unexpected-destination'); throw Error(); }
     stage('hosted-document');
+    if (process.env.QA_INSPECT_ONLY === 'true') {
+      // Structural hints only. Never emit labels, identifiers or field values.
+      for (let i = 0; i < 20 && await page.locator('input:visible').count() < 3; i++) await wait(500);
+      const shapes = [];
+      for (const frame of page.frames()) {
+        const url = URL.parse(frame.url());
+        if (!url || !isCheckout(url)) { shapes.push('outside'); continue; }
+        const shape = await frame.locator('input:visible').evaluateAll(inputs => inputs.map(e => {
+          const hint = [e.id, e.name, e.autocomplete, e.placeholder, e.getAttribute('aria-label')].join(' ');
+          const hints = [/number/i, /card/i, /pan/i, /xxxx/i, /cvv|cvc/i, /exp|mm/i, /name/i, /\d{4}/, /phone/i];
+          return [e.type, e.maxLength, e.inputMode, e.placeholder.length, hints.map(r => +r.test(hint)).join('')].join(':');
+        }));
+        shapes.push(shape.join(','));
+      }
+      stage('shape-' + shapes.join('|'));
+      state.result = 'inspected';
+      return;
+    }
     await submitCard(page, stage, valid);
     for (let n = 0; n < 80; n++) {
       await wait(1000);
