@@ -34,8 +34,27 @@ async function main() {
     stage('hosted-document');
     if (process.env.QA_INSPECT_ONLY === 'true') {
       // Structural hints only. Never emit labels, identifiers or field values.
-      for (let i = 0; i < 20 && await page.locator('input:visible').count() < 3; i++) await wait(500);
+      const first = page.locator('input[inputmode="numeric"][maxlength="19"]:visible');
+      await first.waitFor({state: 'visible'});
+      assertCheckout();
+      function assertCheckout() {
+        if (!valid() || !isCheckout(new URL(page.url()))) throw Error();
+      }
       const shapes = [];
+      const sample = async () => {
+        await wait(450);
+        assertCheckout();
+        const sizes = await page.locator('input:visible').evaluateAll(list => list.map(e =>
+          (e === document.activeElement ? 'f' : '') + e.value.length + '/' + e.value.replace(/\D/g, '').length));
+        shapes.push(sizes.join(','));
+      };
+      await first.click();
+      await sample();
+      for (const group of ['4111','1111','11111111']) {
+        if (!await page.locator('input:focus').count()) break;
+        await page.keyboard.type(group, {delay:90});
+        await sample();
+      }
       for (const frame of page.frames()) {
         const url = URL.parse(frame.url());
         if (!url || !isCheckout(url)) { shapes.push('outside'); continue; }
