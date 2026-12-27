@@ -5,6 +5,7 @@ const { createServer } = require('node:http');
 const { setTimeout: delay } = require('node:timers/promises');
 const { chromium } = require('@playwright/test');
 const assert = require('node:assert/strict');
+const paymob = process.env.HOSTED_TEST_PROVIDER === 'paymob';
 const origin = 'http://127.0.0.1:3388';
 const api = origin + '/api/v1/';
 const state = { stage: 'starting', result: 'running' };
@@ -43,6 +44,27 @@ async function test(browser, variantId, run, fixture = false) {
   const { payment, checkout } = await init.json();
   assert.equal(payment.amount, 94);
   assert.equal(payment.currency, 'EGP');
+  if (paymob) {
+    assert.equal(payment.provider, 'PAYMOB');
+    assert.match(checkout.publicKey, /^egy_pk_test_/i);
+    assert.equal(checkout.mode, 'paymob_intention');
+    await require('./paymob-checkout.cjs').paymobCheckout(page, stage);
+    stage('waiting-for-webhook');
+    for (let i = 0; i < 45; i++) {
+      const list = await req.get(api + 'orders', {headers});
+      assert.equal(list.status(), 200);
+      const { orders } = await list.json();
+      assert.equal(orders.length, 1);
+      const order = orders[0];
+      assert.equal(order.totals.grandTotal, 94);
+      if (order.status === 'CONFIRMED' && order.paymentStatus === 'PAID') {
+        stage('paymob-confirmed');
+        return;
+      }
+      await delay(1500);
+    }
+    throw Error('Paymob order not confirmed');
+  }
   assert.equal(payment.provider, 'STRIPE');
   assert.ok(checkout.publicKey.startsWith('pk_test_'));
   assert.equal(checkout.mode, 'stripe_client_secret');
@@ -93,7 +115,8 @@ async function test(browser, variantId, run, fixture = false) {
 module.exports = { test };
 
 async function main() {
-  const run = process.env.ELEMENTS_TEST_RUN;
+  if (process.env.HOSTED_TEST_PROVIDER) assert.ok(paymob);
+  const run = paymob ? process.env.PAYMOB_TEST_RUN : process.env.ELEMENTS_TEST_RUN;
   assert.ok(/^[a-f0-9]{16}$/.test(run || '') && process.env.RAILWAY_ENVIRONMENT_NAME === 'sandbox');
   const server = createServer((req,res) => {
     if (req.url !== '/result' || req.method !== 'GET') return res.writeHead(404).end();
@@ -103,7 +126,7 @@ async function main() {
   setTimeout(() => process.exit(0), 600000).unref();
   const front = spawn(process.execPath, ['node_modules/next/dist/bin/next','start','-H','127.0.0.1','-p','3388'], {
     env: {PATH: process.env.PATH, NODE_ENV:'production', NEXT_PUBLIC_PORTFOLIO_DEMO:'false',
-      COMMERCE_INTERNAL_API_URL:'http://altura-sandbox-api.railway.internal:4000/api/v1'}, stdio:'ignore',
+      COMMERCE_INTERNAL_API_URL:paymob ? 'http://altura-paymob-sandbox.railway.internal:4000/api/v1' : 'http://altura-sandbox-api.railway.internal:4000/api/v1'}, stdio:'ignore',
   });
   let browser;
   try {
