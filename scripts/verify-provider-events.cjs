@@ -29,6 +29,7 @@ module.exports = async function verifyProviders({
           STRIPE_WEBHOOK_SECRET: secret,
         }
       : {
+          PAYMOB_CALLBACK_LISTENER: 'true',
           PAYMOB_SECRET_KEY: 'egy_sk_test_' + key(),
           PAYMOB_PUBLIC_KEY: 'egy_pk_test_' + key(),
           PAYMOB_HMAC_SECRET: secret,
@@ -47,7 +48,7 @@ module.exports = async function verifyProviders({
       { cwd: tmp, env: { ...env, ...cfg, PORT: port, PAYMENT_MODE: mode }, stdio: 'ignore' },
     );
     const send = async (route, data, headers = {}) => {
-      const target = stripe && route === 'payments/webhooks/stripe'
+      const target = route.startsWith('payments/webhooks/')
         ? 'http://127.0.0.1:4100/api/v1/'
         : base;
       const r = await fetch(target + route, {
