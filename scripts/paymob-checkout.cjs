@@ -4,9 +4,19 @@ const assert = require('node:assert/strict');
 const { setTimeout: wait } = require('node:timers/promises');
 
 async function paymobCheckout(page, stage) {
-  await page.getByRole('button', { name: 'Continue to Paymob test checkout' }).click();
-  await page.waitForURL(url => url.origin === 'https://accept.paymob.com' &&
-    url.pathname.startsWith('/unifiedcheckout/') && /^egy_pk_test_/i.test(url.searchParams.get('publicKey')));
+  stage('paymob-continue');
+  const request = page.waitForRequest(r => {
+    const url = new URL(r.url());
+    return r.isNavigationRequest() && url.origin === 'https://accept.paymob.com' &&
+      url.pathname === '/unifiedcheckout/' && /^egy_pk_test_/i.test(url.searchParams.get('publicKey'));
+  });
+  await Promise.all([request, page.getByRole('button', { name: 'Continue to Paymob test checkout' }).click()]);
+  stage('paymob-navigation');
+  await page.waitForURL(url => url.origin === 'https://accept.paymob.com', { waitUntil: 'domcontentloaded' });
+  await submitCard(page, stage, () => true);
+}
+
+async function submitCard(page, stage, valid) {
   stage('paymob-hosted');
   const trusted = frame => /^https:\/\/([a-z0-9-]+\.)*paymob\.com\//i.test(frame.url());
   const fields = [
@@ -42,12 +52,17 @@ async function paymobCheckout(page, stage) {
       const pay = frame.locator('button:visible,[role=button]:visible').filter({hasText:/^\s*(pay\b|pay now|confirm payment|ادفع)/i}).first();
       if (!await pay.isVisible() || !await pay.isEnabled()) continue;
       assert.ok(trusted(frame));
+      assert.ok(valid());
       stage('paymob-submit-once');
       await pay.click();
       return;
     }
   }
+  if (!filled.size) {
+    const count = await page.locator('input:visible').count();
+    stage('no-matched-fields-' + count + '-frames-' + page.frames().length);
+  }
   throw Error('No supported sandbox form');
 }
 
-module.exports = { paymobCheckout };
+module.exports = { paymobCheckout, submitCard };
