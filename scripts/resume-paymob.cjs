@@ -3,7 +3,7 @@
 const { createServer } = require('node:http');
 const { chromium } = require('@playwright/test');
 const { setTimeout: wait } = require('node:timers/promises');
-const { submitCard } = require('./paymob-checkout.cjs');
+const { submitCard, isCheckout } = require('./paymob-checkout.cjs');
 
 const state = { stage: 'starting', result: 'running' };
 const stage = value => { state.stage = value; };
@@ -30,7 +30,7 @@ async function main() {
     stage('http-' + response.status());
     if (!response.ok()) throw Error();
     await page.waitForLoadState('domcontentloaded');
-    if (new URL(page.url()).origin !== target.origin) { stage('unexpected-destination'); throw Error(); }
+    if (!isCheckout(new URL(page.url()))) { stage('unexpected-destination'); throw Error(); }
     stage('hosted-document');
     await submitCard(page, stage, valid);
     for (let n = 0; n < 80; n++) {
@@ -39,7 +39,7 @@ async function main() {
       if (url.origin === process.env.QA_RETURN_ORIGIN && url.pathname === '/payment-return') {
         stage('returned'); state.result = 'returned'; return;
       }
-      if (url.origin !== target.origin) stage('external-confirmation');
+      if (!isCheckout(url)) stage('external-confirmation');
     }
     stage('no-return');
   } finally { await browser.close(); }

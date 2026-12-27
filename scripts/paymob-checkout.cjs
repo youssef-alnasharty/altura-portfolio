@@ -3,6 +3,9 @@
 const assert = require('node:assert/strict');
 const { setTimeout: wait } = require('node:timers/promises');
 
+// The Egyptian initiation endpoint can redirect to the regional hosted checkout.
+const isCheckout = url => ['https://accept.paymob.com', 'https://eg.checkout.paymob.com'].includes(url.origin);
+
 async function paymobCheckout(page, stage) {
   stage('paymob-continue');
   const request = page.waitForRequest(r => {
@@ -12,23 +15,24 @@ async function paymobCheckout(page, stage) {
   });
   await Promise.all([request, page.getByRole('button', { name: 'Continue to Paymob test checkout' }).click()]);
   stage('paymob-navigation');
-  await page.waitForURL(url => url.origin === 'https://accept.paymob.com', { waitUntil: 'domcontentloaded' });
+  await page.waitForURL(isCheckout, { waitUntil: 'domcontentloaded' });
   await submitCard(page, stage, () => true);
 }
 
 async function submitCard(page, stage, valid) {
   stage('paymob-hosted');
-  const trusted = frame => /^https:\/\/([a-z0-9-]+\.)*paymob\.com\//i.test(frame.url());
+  const trusted = frame => URL.canParse(frame.url()) && isCheckout(new URL(frame.url()));
   const fields = [
-    ['number', /cc-number|card.?number|pan\b|1234|0000|رقم البطاقة/i, '4111111111111111'],
-    ['expiry', /cc-exp|expir|mm\s*\/|valid thru/i, '0139'],
+    ['number', /cc-number|card.?number|card.?num|card.?no|pan\b|1234|0000|رقم البطاقة/i, '4111111111111111'],
+    ['expiry', /cc-exp|expir|mm\s*\/|valid thru|expiry|mm.?yy/i, '0139'],
     ['cvv', /cvv|cvc|cc-csc|security.?code|\*\*\*/i, '123'],
-    ['name', /cc-name|holder|card.?name|name on|full.?name|john|اسم حامل/i, 'Test Account'],
+    ['name', /cc-name|holder|card.?name|name on|full.?name|john|name.?on.?card|name.?as.?on|card.?owner|اسم حامل/i, 'Test Account'],
   ];
   const filled = new Set();
   let choseCard = false;
   for (let step = 0; step < 40; step++) {
     await wait(600);
+    assert.ok(isCheckout(new URL(page.url())));
     for (const frame of page.frames().filter(trusted)) {
       const inputs = await frame.locator('input:visible').all();
       for (const input of inputs) {
@@ -39,20 +43,22 @@ async function submitCard(page, stage, valid) {
         assert.ok(trusted(frame));
         await input.click();
         await input.pressSequentially(field[2], { delay: 50 });
+        if (!(await input.inputValue()).trim()) continue;
         filled.add(field[0]);
         stage('filled-' + [...filled].join('-'));
       }
       if (!choseCard && !filled.size) {
-        const option = frame.getByText(/^(credit or debit card|credit \/ debit card|credit card|debit or credit card|cards?|bank cards?|credit\/debit card)$/i).first();
+        const option = frame.getByText(/^(credit or debit cards?|credit and debit cards?|pay with card|credit \/ debit card|credit card|debit or credit card|cards?|bank cards?|credit\/debit cards?)$/i).first();
         if (await option.isVisible()) { await option.click(); choseCard = true; stage('card-selected'); }
       }
     }
     if (!['number','expiry','cvv'].every(key => filled.has(key))) continue;
+    assert.ok(isCheckout(new URL(page.url())));
     for (const frame of page.frames().filter(trusted)) {
       const pay = frame.locator('button:visible,[role=button]:visible').filter({hasText:/^\s*(pay\b|pay now|confirm payment|ادفع)/i}).first();
       if (!await pay.isVisible() || !await pay.isEnabled()) continue;
       assert.ok(trusted(frame));
-      assert.ok(valid());
+      assert.ok(valid() && isCheckout(new URL(page.url())));
       stage('paymob-submit-once');
       await pay.click();
       return;
@@ -65,4 +71,4 @@ async function submitCard(page, stage, valid) {
   throw Error('No supported sandbox form');
 }
 
-module.exports = { paymobCheckout, submitCard };
+module.exports = { isCheckout, paymobCheckout, submitCard };
