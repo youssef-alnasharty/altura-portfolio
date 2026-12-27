@@ -34,6 +34,24 @@ async function submitCard(page, stage, valid) {
     await wait(600);
     assert.ok(isCheckout(new URL(page.url())));
     for (const frame of page.frames().filter(trusted)) {
+      // Card recognition can expand the form and reorder inputs while typing.
+      // Keep a semantic locator across that render instead of following nth(0).
+      const number = frame.locator('input[inputmode="numeric"][maxlength="19"]:visible, input[autocomplete="cc-number"]:visible, input[id*="cardNumber" i]:visible, input[name*="cardNumber" i]:visible');
+      if (!filled.has('number') && await number.count() === 1 && await number.isEditable()) {
+        stage('card-number');
+        await number.click();
+        await number.pressSequentially(fields[0][2], { delay: 80 });
+        await wait(500);
+        if ((await number.inputValue()).replace(/\D/g, '') !== fields[0][2]) {
+          await number.fill(fields[0][2]);
+          await number.blur();
+          await wait(400);
+        }
+        assert.ok((await number.inputValue()).replace(/\D/g, '') === fields[0][2]);
+        filled.add('number');
+        stage('number-verified');
+        continue;
+      }
       const inputs = await frame.locator('input:visible').all();
       for (const input of inputs) {
         const label = await input.evaluate(e => [e.id, e.name, e.autocomplete, e.placeholder,
@@ -43,7 +61,8 @@ async function submitCard(page, stage, valid) {
         assert.ok(trusted(frame));
         await input.click();
         await input.pressSequentially(field[2], { delay: 50 });
-        if (!(await input.inputValue()).trim()) continue;
+        const value = (await input.inputValue()).trim();
+        if (!value || (field[0] === 'number' && value.replace(/\D/g, '') !== field[2])) continue;
         filled.add(field[0]);
         stage('filled-' + [...filled].join('-'));
       }

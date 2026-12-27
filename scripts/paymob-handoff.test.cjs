@@ -25,14 +25,14 @@ test('a redirected sandbox form receives the public fixture and one submission',
       const pages = {
         'https://shop.test': '<button onclick="location.href=\'/continue\'">Continue to Paymob test checkout</button>',
         'https://accept.paymob.com': '<script>location.replace("https://eg.checkout.paymob.com/")</script>',
-        'https://eg.checkout.paymob.com': '<input autocomplete="cc-number"><input placeholder="MM/YY"><input placeholder="CVV"><input placeholder="Cardholder name"><button onclick="window.submissions++">Pay 94</button><script>window.submissions=0</script>',
+        'https://eg.checkout.paymob.com': '<input inputmode="numeric" maxlength="19" oninput="if(this.value.length===6) this.before(document.createElement(&quot;input&quot;))"><input placeholder="MM/YY"><input placeholder="CVV"><input placeholder="Cardholder name"><button onclick="window.submissions++">Pay 94</button><script>window.submissions=0</script>',
       };
       if (!pages[origin]) return route.abort();
       return route.fulfill({contentType: 'text/html', body: pages[origin].replace('/continue', 'https://accept.paymob.com/unifiedcheckout/?publicKey=egy_pk_test_fixture')});
     });
     await page.goto('https://shop.test');
     await paymobCheckout(page, () => {});
-    assert.deepEqual(await page.locator('input').evaluateAll(list => list.map(input => input.value.length)), [16,4,3,12]);
+    assert.deepEqual(await page.locator('input').evaluateAll(list => list.map(input => input.value.length)), [0,16,4,3,12]);
     assert.equal(await page.evaluate(() => window.submissions), 1);
   } finally { await browser.close(); }
 });
