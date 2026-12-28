@@ -1,3 +1,5 @@
+import { paymobListener } from './modules/payments/paymob-listener';
+import { stripeListener } from './modules/payments/stripe-listener';
 import { ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
@@ -67,7 +69,23 @@ async function bootstrap() {
     SwaggerModule.setup(`${apiPrefix}/docs`, app, document);
   }
 
+  const stripe = process.env.STRIPE_CALLBACK_LISTENER === 'true';
+  const paymob = process.env.PAYMOB_CALLBACK_LISTENER === 'true';
+  if (stripe && paymob) throw new Error('Choose one sandbox listener');
+  const callbacks = stripe || paymob;
+  if (callbacks && (port === 4100 || apiPrefix !== 'api/v1' || config.get('PORTFOLIO_DEMO_ENABLED') ||
+      new URL(config.getOrThrow<string>('DATABASE_URL')).pathname !== '/altura_sandbox')) {
+    throw new Error('Payment listener requires an isolated sandbox and a separate application port');
+  }
   await app.listen(port, host);
+  if (callbacks) {
+    const dispatch = app.getHttpAdapter().getInstance();
+    const server = paymob
+      ? paymobListener(dispatch, config.get('PAYMENT_MODE') === 'paymob')
+      : stripeListener(dispatch, config.get('PAYMENT_MODE') === 'stripe');
+    app.getHttpServer().once('close', () => server.close());
+    server.listen(4100, host);
+  }
 
   console.log(`ALTURA API: http://${host}:${port}/${apiPrefix}`);
   if (isDevelopment) console.log(`Swagger:   http://${host}:${port}/${apiPrefix}/docs`);

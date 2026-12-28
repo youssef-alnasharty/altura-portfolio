@@ -1,0 +1,11 @@
+FROM node:24-bookworm-slim
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+ENV NEXT_PUBLIC_PAYMENT_SANDBOX=true NEXT_PUBLIC_PORTFOLIO_DEMO=false NEXT_PUBLIC_API_URL=/api/v1 NEXT_TELEMETRY_DISABLED=1 NEXT_PUBLIC_SITE_URL=http://127.0.0.1:3388
+RUN npm run build
+RUN apt-get update && apt-get install -y --no-install-recommends chromium ca-certificates fonts-liberation && rm -rf /var/lib/apt/lists/*
+ENV NODE_ENV=production
+USER node
+CMD ["node","scripts/verify-stripe-elements.cjs"]

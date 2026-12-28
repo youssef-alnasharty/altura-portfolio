@@ -24,6 +24,7 @@ interface StripePaymentIntentResponse {
 interface StripeEventEnvelope {
   id?: string;
   type?: string;
+  livemode?: boolean;
   created?: number;
   data?: { object?: Record<string, unknown> };
 }
@@ -53,7 +54,7 @@ export class StripePaymentProvider implements PaymentProviderAdapter {
     let response: Response;
     try {
       response = await fetch('https://api.stripe.com/v1/payment_intents', {
-        method: 'POST',
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
         headers: {
           Authorization: `Bearer ${secretKey}`,
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -67,7 +68,7 @@ export class StripePaymentProvider implements PaymentProviderAdapter {
 
     const payload = (await response.json().catch(() => ({}))) as StripePaymentIntentResponse;
     if (!response.ok || !payload.id) {
-      throw new BadGatewayException(payload.error?.message ?? 'Stripe payment initialization failed');
+      throw new BadGatewayException('Stripe payment initialization failed');
     }
 
     return {
@@ -75,6 +76,26 @@ export class StripePaymentProvider implements PaymentProviderAdapter {
       checkoutSecret: payload.client_secret ?? undefined,
       status: this.mapIntentStatus(payload.status),
       metadata: { stripeStatus: payload.status ?? null },
+    };
+  }
+
+  async inquire(id: string | null): Promise<ProviderWebhookEvent | null> {
+    const key = this.config.get<string>('STRIPE_SECRET_KEY');
+    if (!id || !key?.startsWith('sk_test_')) throw new ServiceUnavailableException('Test intent unavailable');
+    const response = await fetch('https://api.stripe.com/v1/payment_intents/' + encodeURIComponent(id), {
+      headers: { Authorization: 'Bearer ' + key }, redirect: 'error', signal: AbortSignal.timeout(8000),
+    }).catch(() => null);
+    if (!response?.ok) throw new BadGatewayException('Stripe inquiry failed');
+    const intent = await response.json() as Record<string, unknown>;
+    if (intent.id !== id || intent.livemode !== false) throw new BadGatewayException('Unexpected Stripe intent');
+    if (intent.status !== 'succeeded' && intent.status !== 'canceled') return null;
+    return {
+      provider: this.provider, providerPaymentId: id,
+      providerTransactionId: typeof intent.latest_charge === 'string' ? intent.latest_charge : undefined,
+      externalEventId: 'inquiry:' + id + ':' + intent.status, eventType: 'stripe.inquiry',
+      status: intent.status === 'succeeded' ? PaymentStatus.PAID : PaymentStatus.CANCELLED,
+      amountMinor: this.numberField(intent, 'amount_received'),
+      currency: typeof intent.currency === 'string' ? intent.currency.toUpperCase() : undefined,
     };
   }
 
@@ -95,6 +116,7 @@ export class StripePaymentProvider implements PaymentProviderAdapter {
       throw new UnauthorizedException('Invalid Stripe webhook payload');
     }
 
+    if (payload.livemode !== false) throw new UnauthorizedException('Expected a Stripe test event');
     if (!payload.id || !payload.type || !payload.data?.object) {
       throw new UnauthorizedException('Malformed Stripe webhook event');
     }
@@ -156,8 +178,7 @@ export class StripePaymentProvider implements PaymentProviderAdapter {
     const ageSeconds = Math.abs(Date.now() / 1000 - timestampNumber);
     if (ageSeconds > 300) throw new UnauthorizedException('Stripe webhook timestamp is too old');
 
-    const signedPayload = `${timestamp}.${rawBody.toString('utf8')}`;
-    const expected = createHmac('sha256', secret).update(signedPayload).digest('hex');
+    const expected = createHmac('sha256', secret).update(timestamp + '.').update(rawBody).digest('hex');
     const expectedBuffer = Buffer.from(expected, 'hex');
     const valid = signatures.some((signature) => {
       if (!/^[0-9a-f]{64}$/i.test(signature)) return false;
@@ -168,7 +189,8 @@ export class StripePaymentProvider implements PaymentProviderAdapter {
   }
 
   private mapIntentStatus(status?: string): PaymentStatus {
-    if (status === 'succeeded') return PaymentStatus.PAID;
+    // Creation alone cannot certify the amount received. Await callback or inquiry.
+    if (status === 'succeeded') return PaymentStatus.PENDING;
     if (status === 'canceled') return PaymentStatus.CANCELLED;
     if (status === 'requires_action' || status === 'processing' || status === 'requires_confirmation') {
       return PaymentStatus.REQUIRES_ACTION;

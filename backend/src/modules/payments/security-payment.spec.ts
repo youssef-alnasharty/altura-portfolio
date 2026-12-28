@@ -71,6 +71,21 @@ function paymobHmac(payload: ReturnType<typeof paymobFixture>): string {
 describe('Paymob callback integrity', () => {
   const provider = new PaymobPaymentProvider(new ConfigService({ PAYMOB_HMAC_SECRET: paymobSecret }));
 
+  it.each([
+    ['2026-12-27T22:53:55.874000', undefined],
+    ['2026-12-27T22:53:55.874000+02:00', '2026-12-27T20:53:55.874Z'],
+    ['2026-12-27T20:53:55.874Z', '2026-12-27T20:53:55.874Z'],
+    ['invalidZ', undefined],
+  ])('verifies the original signed timestamp and only interprets an explicit zone (%s)', (value, expected) => {
+    const payload = paymobFixture({ created_at: value });
+    const signature = paymobHmac(payload);
+    const { event } = provider.parseTransactionWebhook(payload, signature);
+    expect(event.status).toBe(PaymentStatus.PAID);
+    expect(event.occurredAt?.toISOString()).toBe(expected);
+    const changed = paymobFixture({ created_at: '2026-12-27T19:00:00Z' });
+    expect(() => provider.parseTransactionWebhook(changed, signature)).toThrow('Invalid Paymob HMAC');
+  });
+
   it('accepts a valid signed callback and treats merchant reference/refund amount as non-authoritative', () => {
     const payload = paymobFixture();
     const parsed = provider.parseTransactionWebhook(payload, paymobHmac(payload));
@@ -81,6 +96,26 @@ describe('Paymob callback integrity', () => {
     expect(parsed.event.merchantReference).toBe('altura_payment-1');
     expect(parsed.event.localPaymentId).toBeUndefined();
     expect(parsed.event.refundedAmountMinor).toBeUndefined();
+  });
+
+  it.each([
+    { is_live: true }, { is_live: undefined }, { refunded_amount_cents: 12501 },
+    { refunded_amount_cents: 0 }, { refunded_amount_cents_int: 99 }, { pending: true },
+    { success: false }, { is_refund: true },
+  ])('rejects unsafe refund inquiry %j', async overrides => {
+    const adapter = new PaymobPaymentProvider(new ConfigService({ PAYMOB_API_KEY: 'fixture' }));
+    const { obj } = paymobFixture({ is_refunded: true, is_live: false, refunded_amount_cents: 12500, ...overrides });
+    const post = jest.spyOn(adapter as any, 'post');
+    post.mockResolvedValueOnce({ token: 'fixture' }).mockResolvedValueOnce(obj);
+    await expect(adapter.inquire('7654321', 'payment-1')).rejects.toThrow();
+  });
+
+  it('binds an authenticated refund to the original transaction even on the same order', async () => {
+    const adapter = new PaymobPaymentProvider(new ConfigService({ PAYMOB_API_KEY: 'fixture' }));
+    jest.spyOn(adapter as any, 'post').mockResolvedValue({ token: 'fixture' });
+    const { obj } = paymobFixture({ is_live: false, is_refunded: true, refunded_amount_cents: 12500 });
+    jest.spyOn(adapter as any, 'sale').mockResolvedValue(obj);
+    await expect(adapter.inquire('7654321', 'payment-1', '987655')).rejects.toThrow('Unexpected Paymob order');
   });
 
   it('rejects an invalid HMAC and malformed callback', () => {
@@ -148,7 +183,7 @@ describe('Stripe provider fixtures', () => {
   const provider = new StripePaymentProvider(new ConfigService({ STRIPE_WEBHOOK_SECRET: stripeSecret }));
 
   function stripeFixture(type: string, object: Record<string, unknown>) {
-    const payload = { id: 'evt_fixture_1', type, created: Math.floor(Date.now() / 1000), data: { object } };
+    const payload = { id: 'evt_fixture_1', livemode: false, type, created: Math.floor(Date.now() / 1000), data: { object } };
     const raw = Buffer.from(JSON.stringify(payload));
     const timestamp = Math.floor(Date.now() / 1000);
     const signature = createHmac('sha256', stripeSecret).update(`${timestamp}.${raw.toString('utf8')}`).digest('hex');
@@ -182,7 +217,7 @@ describe('Stripe provider fixtures', () => {
     const fixture = stripeFixture('payment_intent.succeeded', { id: 'pi_fixture_1', amount_received: 12500, currency: 'egp' });
     expect(() => provider.parseWebhook(fixture.raw, 't=1,v1=bad')).toThrow('Stripe webhook timestamp is too old');
     const malformed = stripeFixture('payment_intent.succeeded', { id: 'pi_fixture_1' });
-    const malformedBody = Buffer.from(JSON.stringify({ id: 'evt_fixture_2', type: 'payment_intent.succeeded', data: {} }));
+    const malformedBody = Buffer.from(JSON.stringify({ id: 'evt_fixture_2', livemode: false, type: 'payment_intent.succeeded', data: {} }));
     const timestamp = Math.floor(Date.now() / 1000);
     const signature = createHmac('sha256', stripeSecret).update(`${timestamp}.${malformedBody.toString('utf8')}`).digest('hex');
     expect(() => provider.parseWebhook(malformedBody, `t=${timestamp},v1=${signature}`)).toThrow('Malformed Stripe webhook event');

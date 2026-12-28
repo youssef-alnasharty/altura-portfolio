@@ -22,7 +22,7 @@ async function main() {
   const pw = path.join(tmp, 'pw');
   const password = secret();
   fs.writeFileSync(pw, password, { mode: 0o600 });
-  const url = 'postgresql://qa:' + password + '@127.0.0.1:' + pgPort + '/postgres?connection_limit=12';
+  const url = 'postgresql://qa:' + password + '@127.0.0.1:' + pgPort + '/altura_sandbox?connection_limit=12';
   const env = {
     PATH: process.env.PATH,
     HOME: tmp,
@@ -78,6 +78,12 @@ async function main() {
         (benchmark ? ' -c log_min_duration_statement=0' : ''),
     );
     started = true;
+    const cluster = new PrismaClient({ datasources: { db: { url: url.replace('/altura_sandbox?', '/postgres?') } } });
+    try {
+      await cluster.$executeRawUnsafe('CREATE DATABASE altura_sandbox');
+    } finally {
+      await cluster.$disconnect();
+    }
     run(process.execPath, ['node_modules/prisma/build/index.js', 'migrate', 'deploy']);
     run(process.execPath, ['dist/prisma/seed.js']);
     // No project .env loading by the API.
@@ -111,7 +117,7 @@ async function main() {
       await require('./benchmark-catalog.cjs')({ db, env, tmp, base });
       return;
     }
-    await verify(db, { Authorization: 'Bearer ' + login.body.accessToken }, env, retryCount);
+    await verify(db, { Authorization: 'Bearer ' + login.body.accessToken }, env, retryCount, tmp);
   } finally {
     if (api && api.exitCode === null)
       await new Promise((resolve) => {
@@ -143,7 +149,7 @@ async function request(route, body, headers = {}, key) {
   };
 }
 
-async function verify(db, admin, env, retryCount) {
+async function verify(db, admin, env, retryCount, tmp) {
   const healthRoute = 'orders/maintenance/reservations';
   const health = async () => {
     const r = await request(healthRoute, undefined, admin);
@@ -508,6 +514,23 @@ async function verify(db, admin, env, retryCount) {
   assert.equal((await place(next)).status, 201);
   assert.deepEqual(await stock(last), [1, 1]);
   await assert.rejects(setStock(last, 0), /Inventory_reserved_within_quantity|23514/);
+  await require('./verify-provider-events.cjs')({
+    db, env, tmp, admin, buyer, stock, expire, release,
+    makeOrder: async (signedIn = false) => {
+      const id = variants.shift().id;
+      await setStock(id, 1);
+      // One customer order per adapter uses a fixed subtotal and the seeded shipping method.
+      if (signedIn) {
+        await db.productVariant.update({ where: { id }, data: { price: 82 } });
+        assert.equal((await add({ headers: buyer }, id)).status, 201);
+      }
+      const g = signedIn ? { ...person, key: randomUUID() } : await guest(id);
+      await quote(g);
+      const placed = await place(g);
+      assert.equal(placed.status, 201);
+      return { id, order: placed.body.order, email: g.payload.email };
+    },
+  });
   await require('./verify-catalog.cjs')(db, request, admin);
   console.log('PASS: checkout, replay, stock, ownership, mock payment and expiry');
 }
@@ -518,7 +541,7 @@ main().catch((error) => {
   console.error(
     error.stack
       ?.split('\n')
-      .filter((l) => l.includes('verify-checkout-integrity.cjs') || l.includes('benchmark-catalog.cjs'))
+      .filter((l) => l.includes('verify-checkout-integrity.cjs') || l.includes('benchmark-catalog.cjs') || l.includes('verify-provider-events.cjs'))
       .join('\n'),
   );
   process.exitCode = 1;
