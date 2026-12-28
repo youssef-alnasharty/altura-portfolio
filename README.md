@@ -1,24 +1,29 @@
-# ALTURA · Running apparel storefront
+# ALTURA · Full-stack e-commerce
 
-[**Live demo**](https://altura-portfolio-joujou.vercel.app/) · [Customer and admin previews](https://altura-portfolio-joujou.vercel.app/account/login) · [Cart source](components/CartProvider.tsx)
+[**Open the storefront**](https://altura-portfolio-joujou.vercel.app/) · [Try customer or admin mode](https://altura-portfolio-joujou.vercel.app/account/login) · [Test evidence](docs/CV_EVIDENCE.md) · [GitHub Actions](https://github.com/youssef-alnasharty/altura-portfolio/actions/workflows/checkout.yml)
 
-A Next.js and TypeScript storefront with a product gallery, stock checks, persistent guest carts and simulated checkout. The demo uses sample data and processes no real payments.
+A running apparel store built with **Next.js, TypeScript, NestJS, Prisma and PostgreSQL**. The public demo uses synthetic data and simulated checkout. No password, personal details or real payment required.
 
-[![Meridian T-shirt gallery with color options, sizes and cart controls](altura-product-preview.jpg)](https://altura-portfolio-joujou.vercel.app/products/meridian-tee?color=Bone)
+## What happens when checkout goes wrong?
+
+| Scenario | Verified outcome |
+| --- | --- |
+| [100 concurrent requests for 10 units](docs/CV_EVIDENCE.md#what-the-evidence-supports) | Each of six isolated PostgreSQL runs produced 10 orders and 90 stock conflicts. Zero oversold units. |
+| [A payment notification arrives 12 times](docs/CV_EVIDENCE.md#payment-recovery-under-test) | Concurrent signed fixtures produced one receipt and one stock deduction per provider. |
+| [A refund lookup returns the wrong transaction](docs/CV_EVIDENCE.md#paymob-refund-reconciliation) | Reconciled a full EGP 94 Paymob test refund against the original sale. A repeat inquiry left inventory unchanged. |
+
+[Stripe Elements and Paymob 3-D Secure sandbox runs](docs/CV_EVIDENCE.md#stripe-and-paymob-sandbox-results) were separate from the public demo and CI. The payment tests used no real funds.
 
 ## Try the shopping flow
 
-1. Open the [Meridian T-shirt](https://altura-portfolio-joujou.vercel.app/products/meridian-tee?color=Bone), change color and select a size.
-2. Add it to your cart, change the quantity and check the subtotal. Refresh the page to see the saved cart.
-3. Choose **Customer demo** for a temporary account or **Admin demo** for a read-only look at store operations.
+1. Choose **Customer demo** on the [sign-in page](https://altura-portfolio-joujou.vercel.app/account/login). The temporary session uses sample details.
+2. Open the [Meridian T-shirt](https://altura-portfolio-joujou.vercel.app/products/meridian-tee?color=Bone), pick an available size and add it to the cart. Change the quantity and refresh to check persistence.
+3. Switch between standard and express shipping. Check the total, select **Simulate payment** and find the confirmation number in [Orders](https://altura-portfolio-joujou.vercel.app/account/orders).
+4. In a separate private window, select **Admin demo** to explore the read-only operations dashboard.
 
-## What happens when 100 shoppers want the last 10 units?
+[![Meridian T-shirt gallery with color options, sizes and cart controls](altura-product-preview.jpg)](https://altura-portfolio-joujou.vercel.app/products/meridian-tee?color=Bone)
 
-In six isolated PostgreSQL rounds, each batch of 100 concurrent checkout requests produced ten orders and 90 out-of-stock responses. No units were oversold. Three rounds tested card reservations and three tested cash on delivery. These are local regression tests with synthetic data.
-
-[Results and reproduction](docs/CV_EVIDENCE.md) · [Checkout transaction](backend/src/modules/checkout/checkout.service.ts) · [PostgreSQL tests](scripts/verify-checkout-integrity.cjs) · [Actions](https://github.com/youssef-alnasharty/altura-portfolio/actions/workflows/checkout.yml)
-
-For a quick demo, pick an available size, change the quantity, refresh, then open checkout. Review the total, select **Simulate payment** and match the confirmation number in **Account → Orders**. The public portfolio uses a temporary customer and a read-only admin. No card or personal data is needed.
+[Cart state](components/CartProvider.tsx) · [Checkout transaction](backend/src/modules/checkout/checkout.service.ts) · [Payment reconciliation](backend/src/modules/payments/payments.service.ts) · [PostgreSQL tests](scripts/verify-checkout-integrity.cjs)
 
 ## How does ALTURA know a size is available?
 
