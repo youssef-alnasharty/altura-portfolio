@@ -16,7 +16,7 @@
 | Expired stock is released once | `npm run qa:checkout` | Two concurrent maintenance calls released one hold in total. Late mock success before, after and racing release went to review with no stock movement. |
 | Customer and admin access are separated | Both suites | Non-owners could not read account orders. Guest tracking rejected an account order. Portfolio admin writes were denied. |
 | Browser checkout completes against PostgreSQL | `npm run qa:portfolio` | Customer sign-in, checkout, confirmation, history, admin browsing, restart and cleanup passed with simulated payment. |
-| Unit and in-memory checks | `npm --prefix backend test -- --runInBand` | Initially 319 passing Jest tests in 40 suites. With the payment timestamp regression tests, 328 passed locally in 42 suites. Real database checks are counted separately. |
+| Unit and in-memory checks | `npm --prefix backend test -- --runInBand` | Initially 319 passing Jest tests in 40 suites. With the payment timestamp regression tests, 328 passed locally in 42 suites. The refund follow-up passed 337 in 42 suites in CI. Real database checks are counted separately. |
 
 ## Method and limits
 
@@ -201,8 +201,23 @@ For a negative control, a local browser test combined a success-looking redirect
 
 The external run also exposed a clock error. The stored Paymob payment and inventory timestamps were 7,179 seconds ahead of receipt processing. A local test reproduced the error by sending a signed timestamp without a time zone to a UTC server. The fix uses server time for local changes and preserves only unambiguous provider instants as event metadata. PostgreSQL checks passed for pending, success and replay of an older receipt with a future timestamp. The original sandbox records were left intact. The clock fix was tested with local fixtures, without another external purchase.
 
-These observations cover test payments only. Production settlement, live refunds and Paymob's external inquiry API remain unverified. Three completed orders do not establish a success rate.
+These observations cover test payments only. See the subsequent Paymob refund check below for the final state of the third order. Three completed orders do not establish a success rate.
 
 Suggested CV wording
 
 > Integrated Stripe and Paymob sandbox checkouts and verified signed webhooks and a single inventory deduction for each of three paid orders.
+
+### Paymob refund reconciliation
+
+On 28 December 2026 the merchant dashboard issued one full test refund against the previous EGP 94 Paymob sale. No new order or charge was created. The authenticated lookup before the refund returned HTTP 200 with a successful test sale and zero refunded.
+
+| Observation | Evidence |
+| --- | --- |
+| Initial notification | HTTP 503. The order lookup returned the latest transaction, a refund child with a different ID. ALTURA left the sale paid pending independent confirmation. |
+| Original sale lookup | HTTP 200. Test mode, same transaction, order and integration. The sale reported a cumulative refund of 9,400 minor units in EGP. |
+| Recovery | The [private sandbox check](../backend/scripts/reconcile-paymob-sandbox.cjs) ran the application reconciliation twice. PostgreSQL recorded one processed `paymob.inquiry` refund receipt. The second inquiry was a duplicate. |
+| Final state | Both payment and order were `REFUNDED`. Refunded amount EGP 94. The purchase movement count stayed at one, with zero on hand and zero reserved. No physical return was recorded. |
+
+The external test exercised recovery after an unsuccessful callback. The [automated suite](https://github.com/youssef-alnasharty/altura-portfolio/actions/runs/52196580501) used fixtures to test partial then full refunds, repeated callbacks and rejection of a mismatched transaction. The temporary API key was removed from the active sandbox service. Future inquiries need authorized credentials. Production settlement and live refunds were outside the test.
+
+> Reconciled a Paymob sandbox refund against the original sale after an order lookup returned a refund transaction, verifying idempotent recovery without restocking sold inventory.
