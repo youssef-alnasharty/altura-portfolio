@@ -319,12 +319,14 @@ export function CheckoutPreview() {
   ]);
   const currentQuoteKey = useRef(quoteKey);
   currentQuoteKey.current = quoteKey;
-  const quote = quoted?.key === quoteKey ? quoted.data : null;
+  const hasShippingMethod = shippingMethods.some((method) => method.id === shippingMethodId);
+  const quote = hasShippingMethod && quoted?.key === quoteKey ? quoted.data : null;
   const quoteError = quoteFailure?.key === quoteKey ? quoteFailure.message : "";
   const sessionReady = !mergeFailed && (!portfolio || isSignedIn);
   const canQuote =
     sessionReady &&
     hasAddress &&
+    hasShippingMethod &&
     Boolean(email.trim() && shippingMethodId && lines.length) &&
     authState !== "loading" &&
     !cartLoading;
@@ -332,6 +334,7 @@ export function CheckoutPreview() {
   useEffect(() => {
     let cancelled = false;
     setShippingMethods([]);
+    setShippingError("");
     if (!sessionReady || !lines.length || authState === "loading" || cartLoading) return;
     void request<{ methods: ShippingMethod[] }>("/checkout/shipping-methods", {
       method: "POST",
@@ -339,7 +342,6 @@ export function CheckoutPreview() {
     })
       .then((r) => {
         if (cancelled) return;
-        setShippingError("");
         setShippingMethods(r.methods);
         if (!r.methods.length) setShippingError("No delivery options for this country. Choose another destination.");
         setShippingMethodId((current) =>
@@ -903,7 +905,7 @@ export function CheckoutPreview() {
                     {shippingError}
                   </p>
                 ) : hasAddress ? (
-                  "No shipping methods are available for this destination."
+                  <span role="status">Loading shipping methods…</span>
                 ) : (
                   "Enter your shipping address to view available shipping methods."
                 )}

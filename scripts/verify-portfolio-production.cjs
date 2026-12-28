@@ -146,7 +146,26 @@ async function main() {
       await expect(page.getByRole('button',{name:'Add to cart',exact:true}).first()).toBeEnabled({timeout:20000});
       await page.getByRole('button',{name:'Add to cart',exact:true}).first().click();
       await expect(page.getByRole('dialog',{name:'Shopping cart'})).toBeVisible();
-      await page.getByRole('link',{name:'Checkout',exact:true}).click();
+      stage='shipping methods pending';
+      let releaseMethods;
+      const methodsReady = new Promise(resolve => { releaseMethods = resolve; });
+      const methodsRoute = async route => {
+        await methodsReady;
+        await route.continue();
+      };
+      await page.route('**/checkout/shipping-methods', methodsRoute);
+      try {
+        await page.getByRole('link',{name:'Checkout',exact:true}).click();
+        const shipping = page.getByRole('region', { name: 'Shipping method', exact: true });
+        await expect(shipping.getByRole('status')).toHaveText('Loading shipping methods…');
+        await expect(shipping.getByRole('alert')).toHaveCount(0);
+        await expect(page.getByRole('button',{name:'Simulate payment',exact:true})).toBeDisabled();
+      } finally {
+        releaseMethods();
+      }
+      await expect(page.getByRole('region',{name:'Shipping method',exact:true}).getByRole('radio').first()).toBeVisible();
+      await page.unroute('**/checkout/shipping-methods', methodsRoute);
+      console.log('PASS delayed shipping methods show loading before options, with payment disabled');
       await expect(page.getByPlaceholder('Card number')).toHaveAttribute('readonly','');
       const submit=page.getByRole('button',{name:'Simulate payment',exact:true});
       await expect(submit).toBeEnabled({timeout:20000});
