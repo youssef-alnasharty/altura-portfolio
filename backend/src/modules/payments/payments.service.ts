@@ -316,6 +316,22 @@ export class PaymentsService {
   async handlePaymobWebhook(body: unknown, hmac: string | undefined) {
     this.assertExternalMode(PaymentProvider.PAYMOB);
     const parsed = this.paymobProvider.parseTransactionWebhook(body, hmac);
+    const event = parsed.event;
+    if (event.status === PaymentStatus.REFUNDED && event.providerOrderId) {
+      // A signed parent callback signals a change. Its cumulative amount is unsigned.
+      const payment = await this.findPaymentForEvent(event);
+      if (!payment || this.providerCorrelationError(payment, event) ||
+          !payment.providerTransactionId || payment.providerTransactionId !== event.providerTransactionId ||
+          this.providerAmountMismatch(payment, event)) {
+        throw new ConflictException('Unmatched Paymob refund notification');
+      }
+      const checked = await this.paymobProvider.inquire(event.providerOrderId, payment.id);
+      if (!checked.refundedAmountMinor || checked.providerTransactionId !== event.providerTransactionId ||
+          this.providerCorrelationError(payment, checked) || this.providerAmountMismatch(payment, checked)) {
+        throw new ServiceUnavailableException('Paymob refund confirmation pending');
+      }
+      return this.processWebhookEvent(checked, null);
+    }
     return this.processWebhookEvent(parsed.event, parsed.payload);
   }
 

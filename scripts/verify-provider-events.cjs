@@ -147,7 +147,8 @@ module.exports = async function verifyProviders({
             is_3d_secure: true,
             is_auth: false,
             is_capture: false,
-            is_refunded: false,
+            is_refunded: kind === 'refund',
+            refunded_amount_cents: 1, // Not covered by HMAC. Never use this as the total.
             is_standalone_payment: true,
             is_voided: false,
             order: { id: Number(p.providerOrderId) },
@@ -167,7 +168,7 @@ module.exports = async function verifyProviders({
             true,
             false,
             false,
-            false,
+            obj.is_refunded,
             true,
             false,
             obj.order.id,
@@ -260,6 +261,27 @@ module.exports = async function verifyProviders({
         await challenge.verify();
         console.log('PASS paymob server-clock timestamps despite offset-free provider time');
         console.log('PASS paymob signed pending replay, final success and stale pending delivery');
+      }
+      if (!stripe) {
+        const sale = await scenario();
+        assert.equal((await sale.notify()).code, 201);
+        await sale.verify();
+        assert.equal((await sale.notify('refund')).code, 503);
+        const fixture = path.join(tmp, 'refund-' + sale.p.providerOrderId);
+        const total = Math.round(Number(sale.p.amount) * 100);
+        for (const cents of [100, total]) {
+          require('node:fs').writeFileSync(fixture, String(cents));
+          assert.equal((await sale.notify('refund')).code, 201);
+          assert.equal((await sale.notify('refund')).body.duplicate, true);
+          const payment = await db.payment.findUniqueOrThrow({ where: { id: sale.p.id }, include: { order: true } });
+          const status = cents === total ? 'REFUNDED' : 'PARTIALLY_REFUNDED';
+          assert.equal(payment.status, status);
+          assert.equal(payment.order.status, status);
+          assert.equal(Number(payment.refundedAmount), cents / 100);
+          assert.deepEqual(await stock(sale.id), [0, 0]);
+          assert.equal(await db.inventoryMovement.count({ where: { referenceId: sale.order.id } }), 1);
+        }
+        console.log('PASS Paymob refund inquiry, partial then full, duplicate callbacks and no restock');
       }
       const race = await scenario();
       const route = 'payments/maintenance/' + race.p.id + '/reconcile';

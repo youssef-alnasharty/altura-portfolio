@@ -14,6 +14,9 @@ global.fetch = async (url, options) => {
     const query = JSON.parse(options.body);
     const item = store.get(query.order_id ?? query.merchant_order_id);
     if (!item) return new Response(null, { status: 404 });
+    const fs = require('node:fs');
+    const fixture = 'refund-' + item.order;
+    const refunded = fs.existsSync(fixture) ? Number(fs.readFileSync(fixture, 'utf8')) : 0;
     return Response.json({
       id: Number(item.order) + 500,
       order: { id: Number(item.order), merchant_order_id: item.ref },
@@ -22,7 +25,8 @@ global.fetch = async (url, options) => {
       pending: false,
       is_live: false,
       is_voided: false,
-      is_refunded: false,
+      is_refunded: refunded > 0,
+      refunded_amount_cents: refunded,
       is_standalone_payment: true,
       is_auth: false,
       integration_id: 17,

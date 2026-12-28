@@ -98,6 +98,18 @@ describe('Paymob callback integrity', () => {
     expect(parsed.event.refundedAmountMinor).toBeUndefined();
   });
 
+  it.each([
+    { is_live: true }, { is_live: undefined }, { refunded_amount_cents: 12501 },
+    { refunded_amount_cents: 0 }, { refunded_amount_cents_int: 99 }, { pending: true },
+    { success: false }, { is_refund: true },
+  ])('rejects unsafe refund inquiry %j', async overrides => {
+    const adapter = new PaymobPaymentProvider(new ConfigService({ PAYMOB_API_KEY: 'fixture' }));
+    const { obj } = paymobFixture({ is_refunded: true, is_live: false, refunded_amount_cents: 12500, ...overrides });
+    const post = jest.spyOn(adapter as any, 'post');
+    post.mockResolvedValueOnce({ token: 'fixture' }).mockResolvedValueOnce(obj);
+    await expect(adapter.inquire('7654321', 'payment-1')).rejects.toThrow();
+  });
+
   it('rejects an invalid HMAC and malformed callback', () => {
     const payload = paymobFixture();
     expect(() => provider.parseTransactionWebhook(payload, '0'.repeat(128))).toThrow('Invalid Paymob HMAC');

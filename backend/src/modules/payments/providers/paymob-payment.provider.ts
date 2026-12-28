@@ -161,8 +161,24 @@ export class PaymobPaymentProvider implements PaymentProviderAdapter {
       auth_token: auth.token, ...(order ? { order_id: order } : { merchant_order_id: ref }),
     });
     const event = this.transactionEvent(data);
-    if (data.is_live === true || (order ? event.providerOrderId !== order : event.merchantReference !== ref)) {
+    if (data.is_live !== false || (order ? event.providerOrderId !== order : event.merchantReference !== ref)) {
       throw new BadGatewayException('Unexpected Paymob order');
+    }
+    if (event.status === PaymentStatus.REFUNDED) {
+      // Only the authenticated inquiry can supply the cumulative refund amount.
+      const cents = this.integerValue(data.refunded_amount_cents);
+      const alternate = this.integerValue(data.refunded_amount_cents_int);
+      const total = cents ?? alternate;
+      if (!total || total < 0 || !event.amountMinor || total > event.amountMinor ||
+          (data.refunded_amount_cents != null && cents !== total) ||
+          (data.refunded_amount_cents_int != null && alternate !== total) ||
+          data.success !== true || data.pending !== false || data.is_voided !== false ||
+          data.is_refund === true || data.error_occured === true) {
+        throw new BadGatewayException('Unconfirmed Paymob refund');
+      }
+      event.refundedAmountMinor = total;
+      event.status = total === event.amountMinor ? PaymentStatus.REFUNDED : PaymentStatus.PARTIALLY_REFUNDED;
+      event.externalEventId += ':' + total;
     }
     return { ...event, eventType: 'paymob.inquiry', externalEventId: 'inquiry:' + event.externalEventId };
   }
