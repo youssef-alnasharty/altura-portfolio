@@ -271,3 +271,9 @@ With explicit approval, `QA_EMULATOR=success` enables a single successful respon
 2. Check the runner's gateway, emulator, submit and return flags separately. An issuer challenge can be pending even after the shopper clicks Pay. A return alone cannot authorize fulfillment.
 3. Check HTTP status codes on the callback service without reading query strings. If no POST arrived, check the provider's transaction status and delivery history before changing the signature verifier. If a POST arrived, inspect the response code and the normalized event receipt.
 4. Confirm the matching payment, order, inventory commitment and purchase movement together. Leave ambiguous attempts pending and use the operator inquiry procedure above when available. Never repeat a card submission to recover a missing callback.
+
+### Confirming Egyptian Paymob refunds
+
+An order lookup can return a refund child instead of the original sale. For paid orders, use the stored transaction ID and the [authenticated sale endpoint](https://developers.paymob.com/paymob-docs/developers/transaction-inquiry-apis/transaction-inquiry/by-transaction-id). Confirm the test flag, integration, order, transaction, EGP amount and cumulative refund. A signed parent notification triggers an inquiry because its refund total is outside the HMAC. A refund alone never returns a sold item to inventory.
+
+The isolated operator check in `backend/scripts/reconcile-paymob-sandbox.cjs` takes the provider order and original sale identifiers as arguments. It only reconciles an existing EGP 94 sandbox fixture and checks repeat delivery. It cannot issue a refund. Keep identifiers and credentials out of the repository. The separate API key used for inquiry is shared with live mode. Remove temporary access after the check. Without that credential, a new refund must wait for authorized reconciliation.

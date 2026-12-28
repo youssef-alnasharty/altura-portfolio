@@ -151,17 +151,30 @@ export class PaymobPaymentProvider implements PaymentProviderAdapter {
     return await response.json() as JsonObject;
   }
 
-  async inquire(order: string | null, paymentId: string): Promise<ProviderWebhookEvent> {
+  private async sale(id: string, token: string): Promise<JsonObject> {
+    if (!/^[1-9]\d*$/.test(id)) throw new BadGatewayException('Invalid Paymob transaction');
+    const response = await fetch('https://accept.paymob.com/api/acceptance/transactions/' + id, {
+      method: 'GET', headers: { Authorization: 'Bearer ' + token },
+      redirect: 'error', signal: AbortSignal.timeout(8000),
+    }).catch(() => null);
+    if (!response?.ok) throw new BadGatewayException('Paymob transaction inquiry failed');
+    return await response.json() as JsonObject;
+  }
+
+  async inquire(order: string | null, paymentId: string, transactionId?: string | null): Promise<ProviderWebhookEvent> {
     const apiKey = this.config.get<string>('PAYMOB_API_KEY');
     if (!apiKey) throw new ServiceUnavailableException('Paymob inquiry is not configured');
     const auth = await this.post('/api/auth/tokens', { api_key: apiKey });
     if (typeof auth.token !== 'string' || !auth.token) throw new BadGatewayException('Missing inquiry token');
     const ref = 'altura_' + paymentId;
-    const data = await this.post('/api/ecommerce/orders/transaction_inquiry', {
+    // Order lookup returns the most recent transaction, which may be a refund child.
+    const data = transactionId ? await this.sale(transactionId, auth.token)
+      : await this.post('/api/ecommerce/orders/transaction_inquiry', {
       auth_token: auth.token, ...(order ? { order_id: order } : { merchant_order_id: ref }),
     });
     const event = this.transactionEvent(data);
-    if (data.is_live !== false || (order ? event.providerOrderId !== order : event.merchantReference !== ref)) {
+    if (data.is_live !== false || data.is_refund === true ||
+        (transactionId && event.providerTransactionId !== transactionId) || (order ? event.providerOrderId !== order : event.merchantReference !== ref)) {
       throw new BadGatewayException('Unexpected Paymob order');
     }
     if (event.status === PaymentStatus.REFUNDED) {
@@ -173,7 +186,7 @@ export class PaymobPaymentProvider implements PaymentProviderAdapter {
           (data.refunded_amount_cents != null && cents !== total) ||
           (data.refunded_amount_cents_int != null && alternate !== total) ||
           data.success !== true || data.pending !== false || data.is_voided !== false ||
-          data.is_refund === true || data.error_occured === true) {
+          data.error_occured === true) {
         throw new BadGatewayException('Unconfirmed Paymob refund');
       }
       event.refundedAmountMinor = total;

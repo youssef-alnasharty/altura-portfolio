@@ -10,15 +10,20 @@ global.fetch = async (url, options) => {
     throw Error('Unexpected provider');
   const path = endpoint.pathname;
   if (path === '/api/auth/tokens') return Response.json({ token: randomUUID() });
-  if (path === '/api/ecommerce/orders/transaction_inquiry') {
-    const query = JSON.parse(options.body);
+  const sale = path.match(/^\/api\/acceptance\/transactions\/(\d+)$/);
+  if (sale || path === '/api/ecommerce/orders/transaction_inquiry') {
+    if (sale && (options.method !== 'GET' || !options.headers.Authorization.startsWith('Bearer '))) {
+      throw Error('Expected authenticated sale lookup');
+    }
+    const query = sale ? { order_id: String(Number(sale[1]) - 500) } : JSON.parse(options.body);
     const item = store.get(query.order_id ?? query.merchant_order_id);
     if (!item) return new Response(null, { status: 404 });
     const fs = require('node:fs');
     const fixture = 'refund-' + item.order;
     const refunded = fs.existsSync(fixture) ? Number(fs.readFileSync(fixture, 'utf8')) : 0;
     return Response.json({
-      id: Number(item.order) + 500,
+      is_refund: !sale && refunded > 0,
+      id: Number(item.order) + (!sale && refunded > 0 ? 600 : 500),
       order: { id: Number(item.order), merchant_order_id: item.ref },
       success: true,
       error_occured: false,

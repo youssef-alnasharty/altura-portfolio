@@ -273,6 +273,7 @@ module.exports = async function verifyProviders({
           require('node:fs').writeFileSync(fixture, String(cents));
           assert.equal((await sale.notify('refund')).code, 201);
           assert.equal((await sale.notify('refund')).body.duplicate, true);
+          assert.equal((await reconcile(sale.p)).body.duplicate, true);
           const payment = await db.payment.findUniqueOrThrow({ where: { id: sale.p.id }, include: { order: true } });
           const status = cents === total ? 'REFUNDED' : 'PARTIALLY_REFUNDED';
           assert.equal(payment.status, status);

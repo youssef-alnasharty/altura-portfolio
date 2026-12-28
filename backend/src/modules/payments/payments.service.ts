@@ -325,7 +325,10 @@ export class PaymentsService {
           this.providerAmountMismatch(payment, event)) {
         throw new ConflictException('Unmatched Paymob refund notification');
       }
-      const checked = await this.paymobProvider.inquire(event.providerOrderId, payment.id);
+      if (payment.status === PaymentStatus.REFUNDED && payment.refundedAmount.eq(payment.amount)) {
+        return { received: true, duplicate: true, status: 'already_processed' };
+      }
+      const checked = await this.paymobProvider.inquire(event.providerOrderId, payment.id, payment.providerTransactionId);
       if (!checked.refundedAmountMinor || checked.providerTransactionId !== event.providerTransactionId ||
           this.providerCorrelationError(payment, checked) || this.providerAmountMismatch(payment, checked)) {
         throw new ServiceUnavailableException('Paymob refund confirmation pending');
@@ -382,7 +385,8 @@ export class PaymentsService {
     this.assertExternalMode(payment.provider);
     const event = payment.provider === PaymentProvider.STRIPE
       ? await this.stripeProvider.inquire(payment.providerPaymentId)
-      : await this.paymobProvider.inquire(payment.providerOrderId, payment.id);
+      : await this.paymobProvider.inquire(payment.providerOrderId, payment.id,
+          PAID_PAYMENT_STATUSES.includes(payment.status) ? payment.providerTransactionId : null);
     if (!event) return { resolved: false, status: payment.status };
     if (!payment.providerOrderId && event.provider === PaymentProvider.PAYMOB) {
       // Only a server-authenticated lookup by our unique reference can recover a lost creation response.
